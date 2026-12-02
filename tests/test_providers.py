@@ -450,3 +450,100 @@ def test_video_poll_and_content_preserve_base_query():
         assert session.calls[2][1] == "https://video.example/v1/videos/job1/content?api-version=2024"
 
     asyncio.run(run())
+
+
+def _png_with_text_chunk(payload: bytes) -> bytes:
+    """Insert a tEXt chunk right after IHDR (well inside the first 512 bytes)."""
+    body = b"tEXt" + payload
+    chunk = struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+    base = _png()
+    return base[:33] + chunk + base[33:]
+
+
+def test_png_with_embedded_svg_like_metadata_is_not_rejected_as_svg():
+    async def run():
+        # Some image APIs (e.g. gpt-image) embed SVG watermark metadata inside a
+        # valid PNG; that must not make the raster payload look like an SVG.
+        png = _png_with_text_chunk(b'Comment\x00<svg width="716" height="716"></svg>')
+        assert png.index(b"<svg") < 512
+        session = _session({"data": [{"b64_json": base64.b64encode(png).decode()}]})
+        media = await providers.generate(session, Node(), "image", "a pixel", [], {})
+        assert media.extension == "png" and media.data == png
+
+    asyncio.run(run())
+
+
+def test_textual_svg_payloads_are_still_rejected():
+    assert providers._media_signature(b'<svg xmlns="http://www.w3.org/2000/svg"></svg>') is None
+    assert providers._media_signature(b'  <?xml version="1.0"?><svg></svg>') is None
+    assert providers._media_signature(b"\xef\xbb\xbf<svg></svg>") is None
+
+
+def test_openai_image_blank_b64_json_falls_back_to_url():
+    async def run():
+        for placeholder in ("", "   "):
+            session = _session({"data": [{"b64_json": placeholder, "url": "https://cdn.example/out.png"}]})
+            session.responses.append(FakeResponse(_png()))
+            node = Node(result_hosts=frozenset({"cdn.example"}))
+            media = await providers.generate(session, node, "image", "a pixel", [], {})
+            assert media.data == _png()
+            assert [call[0] for call in session.calls] == ["POST", "GET"]
+            assert session.calls[1][1] == "https://cdn.example/out.png"
+
+    asyncio.run(run())
+
+
+def test_openai_image_non_string_b64_json_is_rejected():
+    async def run():
+        session = _session({"data": [{"b64_json": 123, "url": "https://cdn.example/out.png"}]})
+        with pytest.raises(ProviderError, match="embedded"):
+            await providers.generate(session, Node(), "image", "a pixel", [], {})
+
+    asyncio.run(run())
+
+
+def test_openai_chat_blank_base64_falls_back_to_url():
+    async def run():
+        session = _session({"choices": [{"message": {"images": [
+            {"b64_json": "", "url": "https://cdn.example/out.png"},
+        ]}}]})
+        session.responses.append(FakeResponse(_png()))
+        node = Node(kind="openai_chat", result_hosts=frozenset({"cdn.example"}))
+        media = await providers.generate(session, node, "image", "a pixel", [], {})
+        assert media.data == _png()
+
+    asyncio.run(run())
+
+
+def test_custom_endpoint_blank_data_falls_back_to_url():
+    async def run():
+        session = _session({"media": {"kind": "image", "data": "", "url": "https://cdn.example/out.png"}})
+        session.responses.append(FakeResponse(_png()))
+        node = Node(kind="custom_endpoint", url="https://custom.example/omni", result_hosts=frozenset({"cdn.example"}))
+        media = await providers.generate(session, node, "image", "paint", [], {})
+        assert media.data == _png()
+        assert [call[0] for call in session.calls] == ["POST", "GET"]
+
+    asyncio.run(run())
+
+
+def test_disallowed_result_host_error_points_at_result_hosts():
+    async def run():
+        session = _session({"data": [{"url": "https://evil.example/x.png"}]})
+        with pytest.raises(ProviderError, match="result_hosts"):
+            await providers.generate(session, Node(), "image", "a pixel", [], {})
+
+    asyncio.run(run())
+
+
+def test_result_hosts_extends_instead_of_replacing_provider_host():
+    async def run():
+        # result_hosts adds trusted CDN-style result hosts; the provider origin
+        # itself must remain usable.
+        session = _session({"data": [{"url": "https://provider.example/out.png"}]})
+        session.responses.append(FakeResponse(_png()))
+        node = Node(result_hosts=frozenset({"cdn.example"}))
+        media = await providers.generate(session, node, "image", "a pixel", [], {})
+        assert media.data == _png()
+
+    asyncio.run(run())

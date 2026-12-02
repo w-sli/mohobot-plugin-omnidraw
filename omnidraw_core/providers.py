@@ -273,10 +273,17 @@ def _host_allowlist(allowed_hosts: Iterable[str] | None, default_host: str) -> f
 
 
 def _node_hosts(node: Any, provider_host: str) -> frozenset[str]:
+    """Return the exact result-host allowlist: provider host plus result_hosts.
+
+    The provider host is always accepted because the API key is already sent
+    there; configured ``result_hosts`` only extend the list for CDN-style
+    result URLs and never replace the provider origin.
+    """
+    hosts: set[str] = {provider_host} if provider_host else set()
     configured = getattr(node, "result_hosts", ())
-    if not configured:
-        return frozenset({default_host}) if (default_host := provider_host) else frozenset()
-    return _host_allowlist(configured, provider_host)
+    if configured:
+        hosts.update(_host_allowlist(configured, provider_host))
+    return frozenset(hosts)
 
 
 def _node_url(node: Any) -> tuple[str, str]:
@@ -359,7 +366,10 @@ def _media_signature(data: bytes, *, expected_kind: str | None = None) -> tuple[
     """Return (extension, MIME) only for recognized and structurally valid media."""
     if not isinstance(data, bytes) or not data or len(data) > MAX_MEDIA_BYTES:
         return None
-    if b"<svg" in data[:512].lower():
+    # PNG watermarks/metadata may embed an "<svg" string, so only reject payloads
+    # that actually start like textual XML/SVG instead of scanning arbitrary bytes.
+    head = data[:512].lstrip()
+    if head[:1] == b"<" and b"<svg" in head.lower():
         return None
 
     image: tuple[str, str] | None = None
@@ -635,7 +645,10 @@ async def _download_result(
 ) -> Media:
     checked_url, host = _https_url(url)
     if host not in allowed_hosts:
-        raise ProviderError("The provider returned a disallowed media host.")
+        raise ProviderError(
+            f"The provider returned a disallowed media host ({host}); "
+            "add it to this node's result_hosts allowlist if it is trusted."
+        )
     _, raw, headers = await _request(
         session,
         "GET",
@@ -712,8 +725,14 @@ async def _openai_image(
     if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
         raise ProviderError("The provider returned no image.")
     item = candidates[0]
-    if item.get("b64_json") is not None:
-        return _media_from_bytes(_data_field(item["b64_json"], "image"), "image", model)
+    encoded = item.get("b64_json")
+    if encoded is not None:
+        if not isinstance(encoded, str):
+            raise ProviderError("Invalid embedded media.")
+        # Some providers return `"b64_json": ""` next to a usable URL. Treat a
+        # blank placeholder as absent instead of failing the whole request.
+        if encoded.strip():
+            return _media_from_bytes(_data_field(encoded, "image"), "image", model)
     url = item.get("url")
     if isinstance(url, str):
         return await _download_result(
@@ -756,8 +775,11 @@ def _extract_image_value(candidate: Any) -> tuple[str | None, str | None]:
         if encoded is not None or url is not None:
             return encoded, url
     for key in ("b64_json", "data", "image_base64"):
-        if isinstance(candidate.get(key), str):
-            return candidate[key], None
+        value = candidate.get(key)
+        # Empty placeholders (`""`) are common alongside a usable URL; skip them
+        # so the image_url/url fallback below still runs.
+        if isinstance(value, str) and value.strip():
+            return value, None
     image_url = candidate.get("image_url")
     if isinstance(image_url, dict):
         image_url = image_url.get("url")
@@ -924,8 +946,12 @@ async def _custom_generate(
     payload = _decode_json(raw, MAX_EMBEDDED_RESPONSE_BYTES)
     kind, encoded, result_url = _custom_media(payload)
     if encoded is not None:
-        data = _data_field(encoded, kind)
-        return _media_from_bytes(data, kind, _model(node))
+        if not isinstance(encoded, str):
+            raise ProviderError("Invalid embedded media.")
+        # Empty base64 is a placeholder, not media; fall back to `url`.
+        if encoded.strip():
+            data = _data_field(encoded, kind)
+            return _media_from_bytes(data, kind, _model(node))
     if isinstance(result_url, str):
         return await _download_result(session, result_url, allowed_hosts=_node_hosts(node, provider_host), expected_kind=kind, timeout=_node_timeout(node), model=_model(node))
     raise ProviderError("The provider returned no media.")

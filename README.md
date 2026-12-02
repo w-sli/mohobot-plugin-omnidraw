@@ -4,7 +4,7 @@
 
 这是为 [Mohobot](https://github.com/CarefreeSongs712/mohobot) 独立实现的生图适配插件，功能设计参考公开可见的 [AstrBot OmniDraw](https://github.com/diaomin66/astrbot_plugin_omnidraw) 使用行为；本仓库不复制其 Python 源码、页面构建产物或图片。上游在检查时没有声明 OmniDraw 本体许可证；本适配代码单独采用 MIT。来源与依赖说明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
-> 版本 0.1.0：实验性初始移植。与 AstrBot 版不是配置或 API 兼容包；请在测试实例验证你的 Provider 接口后再用于常驻服务。
+> 版本 0.1.1：修复合法 PNG 因内嵌 SVG 元数据被误判、空 `b64_json` 未回退到 `url`，并明确 `result_hosts` 为扩展白名单。与 AstrBot 版不是配置或 API 兼容包；请在测试实例验证你的 Provider 接口后再用于常驻服务。
 
 ## 能力
 
@@ -65,7 +65,7 @@
 {"name":"image","kind":"openai_image","url":"https://api.example.com/v1","api_key":"REPLACE_ME","model":"image-model","enabled":true,"timeout_seconds":120,"result_hosts":["cdn.example.com"]}
 ```
 
-`kind` 可为 `openai_image`、`openai_chat`、`gemini_official`、`custom_endpoint` 或 `video`。节点的 `url` 必须为 HTTPS 公网主机，不支持 IP literal、内网地址、重定向或环境代理。未配置 `result_hosts` 时，生成结果下载只允许 Provider 自身的精确主机名。不要为不可信 Provider 扩大该白名单。
+`kind` 可为 `openai_image`、`openai_chat`、`gemini_official`、`custom_endpoint` 或 `video`。节点的 `url` 必须为 HTTPS 公网主机，不支持 IP literal、内网地址、重定向或环境代理。生成结果默认只允许从 Provider 自身的精确主机名下载；结果图/视频域名不同（例如 CDN）时，在节点内配置 `result_hosts` 精确主机名列表，它只扩展允许列表、不会替换 Provider 主机。结果主机不在白名单时错误会给出主机名并提示该配置项；不要为不可信 Provider 扩大该白名单。
 
 链路字段用逗号分隔 ID，例如：
 
@@ -94,6 +94,8 @@ chain_optimizer=
 - `gemini_official`：直接请求配置中的完整 `generateContent` HTTPS endpoint，使用 Gemini inlineData 响应。
 - `custom_endpoint`：POST JSON `{action, mode, model, prompt, references, options}`；响应 `media` 对象必须包含 `kind` 和 base64 `data`/`mime_type` 或受限 HTTPS `url`。提示词优化使用 `{action:"optimize", model, prompt}` 并返回 `{prompt}`。
 - `video`：OpenAI-style multipart 提交，响应包含 `id`；随后轮询同源 task URL 或显式 `poll_url` 模板（包含 `{id}`），完成响应给出媒体 URL 或 content URL。不同服务商 API 差异较大，需以测试 Provider 验证。
+
+图片协议中 `b64_json` 为空字符串（同时给出 `url`）时按未提供处理，回退到 URL 下载。PNG 元数据/水印里内嵌的 `<svg` 文本不会被误判为 SVG；只有真正以 XML/SVG 文本开头的响应才会被拒绝。
 
 Provider 不同实现可能仅支持其中一部分能力；失败时插件尝试链路里的下一个节点。响应体、图片、视频均有大小和签名限制，SVG 不接受。参考图支持 `data:` URI 与白名单内的 HTTPS URL；请求不会向这些地址发送 Provider API Key。
 
