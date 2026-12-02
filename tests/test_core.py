@@ -226,6 +226,18 @@ class CacheTests(unittest.TestCase):
             self.assertTrue(recent.exists())
             self.assertLessEqual(sum(item.stat().st_size for item in cache.root.iterdir()), 300_000)
 
+    def test_clear_removes_only_regular_files(self) -> None:
+        png = b"\x89PNG\r\n\x1a\n" + b"clear"
+        with tempfile.TemporaryDirectory() as temp:
+            cache = CacheStore(temp, max_mb=1, ttl_hours=0)
+            stored = cache.save(png)
+            self.assertIsNotNone(cache.get(stored.name))
+            (cache.root / "notes.txt").write_text("keep me", encoding="utf-8")
+            (cache.root / "nested").mkdir()
+            self.assertEqual(cache.clear(), 2)
+            self.assertEqual([entry.name for entry in cache.root.iterdir()], ["nested"])
+            self.assertEqual(cache.clear(), 0)
+
     def test_cache_root_symlink_escape_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)

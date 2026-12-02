@@ -12,12 +12,42 @@
 - `/gif <动作描述>`：请求 Provider 原生返回 GIF；插件不把静态图片伪装成 GIF。
 - `/自拍 <场景描述>`：结合当前人设提示词生成图片。
 - `/视频 <提示词>`：调用显式配置的视频节点并等待任务完成。
-- `/人设`、`/切换人设 <ID>`：查看与切换 schema 中配置的人设。
-- `/切换链路 <text2img|selfie|gif|video> <节点ID>`：切换本次进程的活动链路。
+- 人设查看/切换、链路与模型切换、预设查看/添加/删除、缓存清理与帮助命令。
 - 可选 LLM 工具 `omnidraw_draw`；该开关在插件启动时注册，修改 `llm_tool_enabled` 后需重载插件生效。
 - 支持 OpenAI Images、OpenAI Chat 图片输出、Gemini 原生协议、声明式自定义 JSON 端点和 OpenAI-style 视频任务。
 
 适配不包含 AstrBot Pages。配置使用 Mohobot 包根 `_conf_schema.json` 标准表单。管理命令中的人设、链路与预设修改只作用于当前进程；配置面板不会自动写回这些运行时修改，插件重载后恢复保存的 schema 配置。
+
+## 常用指令
+
+| 指令 | 用途 |
+|---|---|
+| `/画 [提示词] [--参数 值]` | 文生图；带图时自动图生图 |
+| `/gif [动作描述] [--frame_count 9]` | 生成原生 GIF |
+| `/自拍 [动作/场景] [--参数 值]` | 使用当前人设生成自拍 |
+| `/视频 [提示词] [--参数 值]` | 提交视频任务，完成后自动发送 |
+| `/人设`、`/查看人设 [序号/ID/名称]` | 查看人设列表或详情 |
+| `/切换人设 [序号/ID/名称]` | 管理员切换当前人设 |
+| `/切换链路 [画图/自拍/gif/视频/副脑] [节点ID]` | 管理员切换链路首选节点 |
+| `/切换模型 [画图/自拍/gif/视频] [序号或名称]` | 管理员查看或切换链路节点 |
+| `/查看预设 [预设名]`、`/极速宏` | 查看预设列表或单个预设 |
+| `/添加预设 <名称> <提示词>` | 管理员添加/更新预设；也支持 `名称:提示词` |
+| `/删除预设 <名称>` | 管理员删除预设 |
+| `/清理缓存` | 管理员清理插件媒体缓存 |
+| `/万象帮助`、`/omnidraw` | 查看帮助 |
+
+### 单次参数
+
+提示词末尾可追加 `--key value` 或 `--key=value`，会作为本次生成的 Provider 参数：
+
+```text
+/画 赛博朋克猫咪 --size 1024x1536 --quality high
+/gif 小猫挥手 --frame_count 9 --frame_duration_ms 200
+/自拍 海边散步 --output_format gif
+/视频 森林里跳舞 --seconds 8
+```
+
+支持 `size`、`quality`、`style`、`background`、`output_format`、`n`、`image_size`、`aspect_ratio`、`complexity`、`frame_count`、`frame_duration_ms`、`seconds`、`seed`、`temperature`、`top_p`、`top_k`、`max_output_tokens`。各 Provider 只转发自己支持的字段；不认识的 `--参数` 会原样留在提示词里。
 
 ## 安装
 
@@ -47,7 +77,7 @@ chain_video=video
 chain_optimizer=
 ```
 
-参考图片 URL 只会从消息图片段读取；每个 URL 的精确主机名必须出现在 `reference_hosts` 白名单中。插件拒绝 HTTP、IP literal、内网解析结果和重定向，也不会把 Provider API Key 发送到图片主机。
+参考图片只会从消息图片段读取。OneBot 回传的 `data:` URI（base64 图片，或宿主通过 `get_image` 归一化后的结果）直接解码使用，不经过网络；HTTP(S) 形式的 URL 则要求每个精确主机名出现在 `reference_hosts` 白名单中。插件拒绝 HTTP、IP literal、内网解析结果和重定向，也不会把 Provider API Key 发送到图片主机。
 
 `personas` 同样是 JSON object 字符串列表，例如：
 
@@ -65,7 +95,11 @@ chain_optimizer=
 - `custom_endpoint`：POST JSON `{action, mode, model, prompt, references, options}`；响应 `media` 对象必须包含 `kind` 和 base64 `data`/`mime_type` 或受限 HTTPS `url`。提示词优化使用 `{action:"optimize", model, prompt}` 并返回 `{prompt}`。
 - `video`：OpenAI-style multipart 提交，响应包含 `id`；随后轮询同源 task URL 或显式 `poll_url` 模板（包含 `{id}`），完成响应给出媒体 URL 或 content URL。不同服务商 API 差异较大，需以测试 Provider 验证。
 
-Provider 不同实现可能仅支持其中一部分能力；失败时插件尝试链路里的下一个节点。响应体、图片、视频均有大小和签名限制，SVG 不接受。参考图目前仅接收解析为可公开 HTTPS 的 OneBot 图片 URL；请求不会向这些地址发送 Provider API Key。
+Provider 不同实现可能仅支持其中一部分能力；失败时插件尝试链路里的下一个节点。响应体、图片、视频均有大小和签名限制，SVG 不接受。参考图支持 `data:` URI 与白名单内的 HTTPS URL；请求不会向这些地址发送 Provider API Key。
+
+### 与上游 AstrBot 版的差异
+
+本适配是独立实现，不包含 AstrBot Pages、人设参考图上传/排序、`/签到` 领额度、指令回复文案自定义、成功耗时/模型展示和聊天内修改人设。人设参考图可以通过 `personas[].references` 配置 HTTPS URL（受 `reference_hosts` 约束）。配额是进程内计数，不是持久化计费系统。
 
 ## 权限与额度
 

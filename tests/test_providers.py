@@ -267,6 +267,7 @@ def test_openai_chat_extracts_base64_image_and_encodes_references():
         assert media.data == _png()
         message = session.calls[0][2]["json"]["messages"][0]["content"]
         assert message[1]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert session.calls[0][1] == "https://provider.example/v1/chat/completions"
 
     asyncio.run(run())
 
@@ -386,5 +387,66 @@ def test_compressed_content_is_signature_checked_after_decompression():
         session = FakeSession([FakeResponse(compressed, headers={"Content-Length": str(len(compressed)), "Content-Encoding": "gzip"})])
         result = await providers.fetch_image(session, "https://images.example/a.png", ["images.example"])
         assert result == _png()
+
+    asyncio.run(run())
+
+
+def test_video_accepts_task_id_alias_and_direct_media_url():
+    async def run():
+        session = FakeSession([
+            FakeResponse(_json({"task_id": "job1", "status": "completed", "url": "https://video.example/out.mp4"})),
+            FakeResponse(_png_video_fixture()),
+        ])
+        node = Node(kind="video", url="https://video.example/v1/videos", poll_interval=0.05)
+        media = await providers.generate(session, node, "video", "go", [], {})
+        assert media.kind == "video" and media.extension == "mp4"
+        assert [call[0] for call in session.calls] == ["POST", "GET"]
+        assert session.calls[1][1] == "https://video.example/out.mp4"
+
+    asyncio.run(run())
+
+
+def test_video_completed_submit_without_id_downloads_direct_url():
+    async def run():
+        session = FakeSession([
+            FakeResponse(_json({"status": "completed", "download_url": "https://video.example/out.mp4"})),
+            FakeResponse(_png_video_fixture()),
+        ])
+        node = Node(kind="video", url="https://video.example/v1/videos", poll_interval=0.05)
+        media = await providers.generate(session, node, "video", "go", [], {})
+        assert media.kind == "video" and media.extension == "mp4"
+        assert [call[0] for call in session.calls] == ["POST", "GET"]
+
+    asyncio.run(run())
+
+
+def test_large_base64_image_response_is_not_capped_by_control_json_limit():
+    async def run():
+        # Real image APIs commonly inline several MiB of base64 JSON; the
+        # 2 MiB control-plane JSON bound must not reject them.
+        large = _png() + b"\x00" * (2 * 1024 * 1024)
+        session = _session({"data": [{"b64_json": base64.b64encode(large).decode()}]})
+        media = await providers.generate(session, Node(), "image", "large", [], {})
+        assert media.data == large and media.extension == "png"
+
+    asyncio.run(run())
+
+
+def test_video_poll_and_content_preserve_base_query():
+    async def run():
+        session = FakeSession([
+            FakeResponse(_json({"id": "job1", "status": "queued"})),
+            FakeResponse(_json({"id": "job1", "status": "completed"})),
+            FakeResponse(_png_video_fixture()),
+        ])
+        node = Node(
+            kind="video",
+            url="https://video.example/v1/videos?api-version=2024",
+            poll_interval=0.05,
+        )
+        media = await providers.generate(session, node, "video", "go", [], {})
+        assert media.kind == "video"
+        assert session.calls[1][1] == "https://video.example/v1/videos/job1?api-version=2024"
+        assert session.calls[2][1] == "https://video.example/v1/videos/job1/content?api-version=2024"
 
     asyncio.run(run())

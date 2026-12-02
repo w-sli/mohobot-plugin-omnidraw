@@ -33,7 +33,10 @@ from typing import Any, Iterable, Mapping
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import aiohttp
-from aiohttp.abc import AbstractResolver, ResolveResult
+# ResolveResult only exists on newer aiohttp; the host minimum is 3.9, whose
+# resolver contract is a plain list of address dicts. Keep this import free of
+# symbols that are absent there.
+from aiohttp.abc import AbstractResolver
 from aiohttp.resolver import ThreadedResolver
 
 
@@ -50,6 +53,9 @@ __all__ = [
 # already bounded references supplied by common plugin code.
 MAX_MEDIA_BYTES = 25 * 1024 * 1024
 MAX_JSON_BYTES = 2 * 1024 * 1024
+# Image-generation protocols may inline base64 media in their JSON response,
+# so media-bearing endpoints need a bound that fits the largest accepted image.
+MAX_EMBEDDED_RESPONSE_BYTES = (MAX_MEDIA_BYTES + 2) // 3 * 4 + 1024 * 1024
 MAX_REFERENCE_BYTES = 20 * 1024 * 1024
 MAX_REFERENCE_TOTAL = 40 * 1024 * 1024
 MAX_TIMEOUT_SECONDS = 600.0
@@ -95,7 +101,7 @@ class _PublicResolver(AbstractResolver):
         host: str,
         port: int = 0,
         family: int = 0,
-    ) -> list[ResolveResult]:
+    ) -> list[dict[str, Any]]:
         try:
             ipaddress.ip_address(host.rstrip("."))
         except ValueError:
@@ -106,7 +112,7 @@ class _PublicResolver(AbstractResolver):
         records = await self._delegate.resolve(host, port, family)
         if not records:
             raise OSError("hostname has no usable addresses")
-        safe: list[ResolveResult] = []
+        safe: list[dict[str, Any]] = []
         for record in records:
             try:
                 address = ipaddress.ip_address(record["host"].split("%", 1)[0])
@@ -139,7 +145,6 @@ def new_session(*, timeout: float = 120.0) -> aiohttp.ClientSession:
         use_dns_cache=False,
         limit=20,
         limit_per_host=5,
-        ssl=True,
     )
     session = aiohttp.ClientSession(
         connector=connector,
@@ -150,7 +155,6 @@ def new_session(*, timeout: float = 120.0) -> aiohttp.ClientSession:
         raise_for_status=False,
         cookie_jar=aiohttp.DummyCookieJar(),
         headers={},
-        middlewares=(),
         loop=loop,
     )
     _SAFE_SESSIONS.add(session)
@@ -443,8 +447,8 @@ def _decode_http_body(data: bytes, headers: Mapping[str, Any], max_bytes: int) -
     return bytes(output)
 
 
-def _decode_json(data: bytes) -> dict[str, Any]:
-    if len(data) > MAX_JSON_BYTES:
+def _decode_json(data: bytes, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any]:
+    if len(data) > max_bytes:
         raise ProviderError("The provider response is too large.")
     try:
         result = json.loads(data.decode("utf-8"))
@@ -592,7 +596,13 @@ def _chat_url(base: str) -> str:
 
 
 def _options_for_images(options: Any) -> dict[str, Any]:
-    return _safe_options(options, {"size", "quality", "style", "background", "output_format", "n"})
+    return _safe_options(
+        options,
+        {
+            "size", "quality", "style", "background", "output_format", "n",
+            "frame_count", "frame_duration_ms", "complexity",
+        },
+    )
 
 
 def _options_for_video(options: Any) -> dict[str, Any]:
@@ -685,11 +695,19 @@ async def _openai_image(
         form = aiohttp.FormData()
         for key, value in body.items():
             form.add_field(key, str(value))
-        _multipart_refs(form, references, field="image[]")
-        _, raw, _ = await _request(session, "POST", target, timeout=timeout, headers=headers, data=form)
+        # OpenAI accepts a bare `image` field for one reference (dall-e-2) and
+        # `image[]` for multiple references (gpt-image-1).
+        _multipart_refs(form, references, field="image[]" if len(references) > 1 else "image")
+        _, raw, _ = await _request(
+            session, "POST", target, timeout=timeout, headers=headers, data=form,
+            max_bytes=MAX_EMBEDDED_RESPONSE_BYTES,
+        )
     else:
-        _, raw, _ = await _request(session, "POST", target, timeout=timeout, headers=headers, json_body=body)
-    payload = _decode_json(raw)
+        _, raw, _ = await _request(
+            session, "POST", target, timeout=timeout, headers=headers, json_body=body,
+            max_bytes=MAX_EMBEDDED_RESPONSE_BYTES,
+        )
+    payload = _decode_json(raw, MAX_EMBEDDED_RESPONSE_BYTES)
     candidates = payload.get("data")
     if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
         raise ProviderError("The provider returned no image.")
@@ -771,12 +789,13 @@ async def _openai_chat(
     _, raw, _ = await _request(
         session,
         "POST",
-        base,
+        _chat_url(base),
         timeout=_node_timeout(node),
         headers={**_bearer(node), "Content-Type": "application/json"},
         json_body=body,
+        max_bytes=MAX_EMBEDDED_RESPONSE_BYTES,
     )
-    payload = _decode_json(raw)
+    payload = _decode_json(raw, MAX_EMBEDDED_RESPONSE_BYTES)
     candidate = _chat_image_candidate(payload)
     data, url = _extract_image_value(candidate)
     if data is not None:
@@ -827,8 +846,9 @@ async def _gemini_generate(
         timeout=_node_timeout(node),
         headers=_gemini_headers(node),
         json_body=body,
+        max_bytes=MAX_EMBEDDED_RESPONSE_BYTES,
     )
-    payload = _decode_json(raw)
+    payload = _decode_json(raw, MAX_EMBEDDED_RESPONSE_BYTES)
     candidates = payload.get("candidates")
     if isinstance(candidates, list):
         for candidate in candidates:
@@ -892,8 +912,16 @@ async def _custom_generate(
     if len(encoded_options) > 64 * 1024:
         raise ProviderError("Invalid provider options.")
     body = {"action": "generate", "mode": mode, "model": _model(node), "prompt": prompt, "references": encoded_refs, "options": custom_options}
-    _, raw, _ = await _request(session, "POST", url, timeout=_node_timeout(node), headers={**_bearer(node), "Content-Type": "application/json"}, json_body=body)
-    payload = _decode_json(raw)
+    _, raw, _ = await _request(
+        session,
+        "POST",
+        url,
+        timeout=_node_timeout(node),
+        headers={**_bearer(node), "Content-Type": "application/json"},
+        json_body=body,
+        max_bytes=MAX_EMBEDDED_RESPONSE_BYTES,
+    )
+    payload = _decode_json(raw, MAX_EMBEDDED_RESPONSE_BYTES)
     kind, encoded, result_url = _custom_media(payload)
     if encoded is not None:
         data = _data_field(encoded, kind)
@@ -919,8 +947,21 @@ async def _video_generate(
     _multipart_refs(form, references, field="input_reference")
     _, raw, _ = await _request(session, "POST", base, timeout=timeout, headers=headers, data=form)
     task = _decode_json(raw)
-    task_id = task.get("id")
+    task_id = task.get("id") or task.get("task_id") or task.get("taskId")
     if not isinstance(task_id, str) or not task_id or len(task_id) > 512:
+        # Some providers finish very short jobs in the submit response and
+        # return the media URL directly instead of a task id.
+        for key in ("url", "video_url", "download_url"):
+            direct_url = task.get(key)
+            if isinstance(direct_url, str):
+                return await _download_result(
+                    session,
+                    direct_url,
+                    allowed_hosts=_node_hosts(node, provider_host),
+                    expected_kind="video",
+                    timeout=timeout,
+                    model=model,
+                )
         raise ProviderError("The video provider returned an invalid task.")
 
     configured_poll = getattr(node, "poll_url", None)
@@ -936,7 +977,7 @@ async def _video_generate(
             path = f"{path}/{quote(task_id, safe='')}"
         else:
             path = f"{path}/videos/{quote(task_id, safe='')}"
-        poll_url = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+        poll_url = urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
 
     try:
         poll_timeout = float(getattr(node, "poll_timeout", timeout))
@@ -990,7 +1031,7 @@ async def _video_generate(
             content_path = f"{path}/{quote(task_id, safe='')}/content"
         else:
             content_path = f"{path}/videos/{quote(task_id, safe='')}/content"
-        content_url = urlunsplit((parts.scheme, parts.netloc, content_path, "", ""))
+        content_url = urlunsplit((parts.scheme, parts.netloc, content_path, parts.query, ""))
     _, video, headers_out = await _request(session, "GET", content_url, timeout=timeout, headers=headers, max_bytes=MAX_MEDIA_BYTES)
     video = _decode_http_body(video, headers_out, MAX_MEDIA_BYTES)
     return _media_from_bytes(video, "video", model)

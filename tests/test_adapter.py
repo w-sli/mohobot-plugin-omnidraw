@@ -8,6 +8,7 @@ stub is restored afterwards to keep the rest of the suite isolated.
 from __future__ import annotations
 
 import asyncio
+import base64
 from datetime import date
 import importlib.util
 from pathlib import Path
@@ -267,7 +268,7 @@ def test_video_requires_positive_poll_interval():
 def test_reference_urls_need_host_allowlist():
     plugin = _plugin()
     plugin.session = object()
-    sent = asyncio.run(
+    result = asyncio.run(
         plugin._generate(
             ("bot", "private", "100"),
             "image",
@@ -278,7 +279,7 @@ def test_reference_urls_need_host_allowlist():
             [],
         )
     )
-    assert sent is False
+    assert isinstance(result, str) and "参考图" in result
 
 
 def test_tool_requires_flag_and_send_context():
@@ -294,3 +295,206 @@ def test_tool_requires_flag_and_send_context():
             {"bot_id": "bot", "chat_type": "private", "chat_id": "999", "user_id": "999"},
         )
     )
+
+
+_PNG_1X1 = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+
+def _image_node_config():
+    return {
+        "nodes": [
+            {
+                "name": "image",
+                "kind": "openai_image",
+                "url": "https://api.example.com/v1",
+                "api_key": "k",
+                "model": "image-model",
+            }
+        ],
+        "chain_text2img": "image",
+    }
+
+
+def test_on_message_prefers_normalized_event_message():
+    plugin = _plugin({"usable_users": ["100"]})
+    captured = {}
+
+    async def fake_draw(user, destination, mode, prompt, urls):
+        captured["urls"] = urls
+        return None
+
+    plugin._draw = fake_draw
+    data_uri = "data:image/png;base64," + base64.b64encode(_PNG_1X1).decode("ascii")
+    event = FakeEvent(
+        user_id=100,
+        message=[
+            {"type": "text", "data": {"text": "/画 a cat"}},
+            {"type": "image", "data": {"url": data_uri}},
+        ],
+    )
+    # 宿主归一化只更新 event.message；raw_event 仍是未归一化的旧消息。
+    stale_raw = {"message": [{"type": "text", "data": {"text": "/画 a cat"}}]}
+    assert asyncio.run(plugin.on_message("bot", event, stale_raw)) == (True, None)
+    assert captured["urls"] == (data_uri,)
+
+
+def test_data_uri_reference_reaches_provider_as_edit():
+    plugin = _plugin(_image_node_config())
+    plugin.session = object()
+    plugin._ws = FakeWS()
+    captured = {}
+
+    async def fake_generate(session, node, mode, prompt, refs, options):
+        captured["mode"] = mode
+        captured["refs"] = refs
+        return types.SimpleNamespace(kind="image", data=_PNG_1X1, extension="png")
+
+    original = adapter.generate
+    adapter.generate = fake_generate
+    try:
+        data_uri = "data:image/png;base64," + base64.b64encode(_PNG_1X1).decode("ascii")
+        node = plugin.config.nodes[0]
+        result = asyncio.run(
+            plugin._generate(
+                ("bot", "private", "100"),
+                "image",
+                "a cat",
+                (data_uri,),
+                plugin.config,
+                {"image": node},
+                [node],
+            )
+        )
+    finally:
+        adapter.generate = original
+
+    assert result is True
+    assert captured["mode"] == "edit"
+    assert captured["refs"] == [_PNG_1X1]
+
+
+def test_invalid_data_uri_returns_reference_error():
+    plugin = _plugin(_image_node_config())
+    plugin.session = object()
+    result = asyncio.run(
+        plugin._generate(
+            ("bot", "private", "100"),
+            "image",
+            "a cat",
+            ("data:image/png;base64,not-valid-base64!!!",),
+            plugin.config,
+            {},
+            [],
+        )
+    )
+    assert isinstance(result, str) and "参考图" in result
+
+
+def test_parse_options_extracts_known_values_and_keeps_unknown_text():
+    prompt, options = adapter.Plugin._parse_options(
+        "赛博朋克猫 --size 1024x1536 --quality=high --frame_count 99 --unknown x"
+    )
+    assert prompt == "赛博朋克猫 --unknown x"
+    assert options == {"size": "1024x1536", "quality": "high", "frame_count": 16}
+
+
+def test_parse_options_rejects_invalid_values_and_keeps_them_in_prompt():
+    prompt, options = adapter.Plugin._parse_options("猫 --n abc --output_format bmp")
+    assert prompt == "猫 --n abc --output_format bmp"
+    assert options == {}
+
+
+def test_draw_applies_inline_options_and_strips_them_from_prompt():
+    plugin = _plugin(_image_node_config())
+    plugin.session = object()
+    plugin._ws = FakeWS()
+    captured = {}
+
+    async def fake_generate(destination, mode, prompt, urls, cfg, nodes, chain, overrides):
+        captured.update(prompt=prompt, overrides=overrides)
+        return True
+
+    plugin._generate = fake_generate
+    result = asyncio.run(
+        plugin._draw(
+            "100", ("bot", "private", "100"), "image",
+            "赛博朋克猫 --size 512x512 --quality high", (),
+        )
+    )
+    assert result is None
+    assert captured["prompt"] == "赛博朋克猫"
+    assert captured["overrides"] == {"size": "512x512", "quality": "high"}
+
+
+def test_manage_lists_and_switches_personas_by_index_name_and_id():
+    plugin = _plugin(
+        {
+            "personas": [
+                {"id": "p1", "name": "椰子", "base_prompt": "黑发", "references": []},
+                {"id": "p2", "name": "星星", "base_prompt": "银发", "references": []},
+            ],
+            "active_persona": "p1",
+            "presets": [{"name": "胶片", "prompt": "35mm film"}],
+            "nodes": [
+                {"name": "n1", "kind": "openai_image", "url": "https://api.example.com/v1", "api_key": "k", "model": "m"},
+                {"name": "n2", "kind": "openai_image", "url": "https://api.example.com/v1", "api_key": "k", "model": "m"},
+            ],
+            "chain_text2img": "n1,n2",
+            "admin_only_management": True,
+        }
+    )
+    adapter.Plugin._admins = frozenset({"admin"})
+    try:
+        listing = plugin._manage("/人设", "", "user")
+        assert "椰子" in listing and "当前" in listing
+        assert "银发" in plugin._manage("/查看人设", "2", "user")
+        assert "已切换人设：p2" in plugin._manage("/切换人设", "星星", "admin")
+        assert "35mm film" in plugin._manage("/查看预设", "胶片", "user")
+        assert "胶片" in plugin._manage("/查看预设", "", "user")
+        assert "缓存未启用" in plugin._manage("/清理缓存", "", "admin")
+    finally:
+        adapter.Plugin._admins = frozenset()
+
+
+def test_manage_switches_chain_by_chinese_target_and_model_index():
+    plugin = _plugin(
+        {
+            "nodes": [
+                {"name": "n1", "kind": "openai_image", "url": "https://api.example.com/v1", "api_key": "k", "model": "m"},
+                {"name": "n2", "kind": "openai_image", "url": "https://api.example.com/v1", "api_key": "k", "model": "m"},
+            ],
+            "chain_text2img": "n1,n2",
+        }
+    )
+    adapter.Plugin._admins = frozenset({"admin"})
+    try:
+        assert "已将 n2" in plugin._manage("/切换链路", "画图 n2", "admin")
+        listing = plugin._manage("/切换模型", "画图", "admin")
+        assert "n1" in listing and "n2" in listing
+        assert "已将 n1" in plugin._manage("/切换模型", "画图 2", "admin")
+        assert "没有管理权限" in plugin._manage("/切换模型", "画图", "user")
+    finally:
+        adapter.Plugin._admins = frozenset()
+
+
+def test_switch_rejects_nodes_of_the_wrong_kind():
+    plugin = _plugin(
+        {
+            "nodes": [
+                {"name": "n1", "kind": "openai_image", "url": "https://api.example.com/v1", "api_key": "k", "model": "m"},
+                {"name": "v1", "kind": "video", "url": "https://api.example.com/v1/videos", "api_key": "k", "model": "m"},
+            ],
+            "chain_text2img": "n1",
+            "chain_video": "v1",
+        }
+    )
+    adapter.Plugin._admins = frozenset({"admin"})
+    try:
+        assert "视频链路只能" in plugin._manage("/切换链路", "视频 n1", "admin")
+        assert "其他链路不能" in plugin._manage("/切换链路", "画图 v1", "admin")
+        listing = plugin._manage("/切换模型", "视频", "admin")
+        assert "v1" in listing and "n1" not in listing
+    finally:
+        adapter.Plugin._admins = frozenset()

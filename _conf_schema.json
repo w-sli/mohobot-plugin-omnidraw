@@ -2,7 +2,7 @@
   "nodes": {
     "type": "list",
     "default": [],
-    "description": "Provider 节点 JSON 字符串列表；每项至少包含 id、kind、url、key、model。"
+    "description": "Provider 节点 JSON 字符串列表；每项至少包含 name（或 id）、kind、url、key、model。"
   },
   "chain_text2img": {
     "type": "string",

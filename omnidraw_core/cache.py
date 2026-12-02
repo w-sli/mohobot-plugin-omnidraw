@@ -141,6 +141,27 @@ class CacheStore:
                 continue
         return removed
 
+    def clear(self) -> int:
+        """Remove every regular file directly under the cache root.
+
+        Symlinks and directories are never followed or deleted, and an
+        inaccessible root is treated as empty. Returns the file count removed.
+        """
+        try:
+            root = self._safe_root()
+        except (OSError, ValueError):
+            return 0
+        removed = 0
+        for entry in root.iterdir():
+            try:
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                entry.unlink()
+                removed += 1
+            except OSError:
+                continue
+        return removed
+
     def get(self, filename: str) -> Path | None:
         """Return an existing safe cache file by generated basename, or None."""
         if (
