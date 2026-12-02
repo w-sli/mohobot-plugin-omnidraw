@@ -1,0 +1,127 @@
+{
+  "nodes": {
+    "type": "list",
+    "default": [],
+    "description": "Provider 节点 JSON 字符串列表；每项至少包含 id、kind、url、key、model。"
+  },
+  "chain_text2img": {
+    "type": "string",
+    "default": "image",
+    "description": "文生图链路，逗号分隔节点 ID。"
+  },
+  "chain_selfie": {
+    "type": "string",
+    "default": "image",
+    "description": "人设自拍链路，逗号分隔节点 ID。"
+  },
+  "chain_gif": {
+    "type": "string",
+    "default": "image",
+    "description": "GIF 链路，逗号分隔节点 ID。"
+  },
+  "chain_video": {
+    "type": "string",
+    "default": "video",
+    "description": "视频链路，逗号分隔节点 ID。"
+  },
+  "chain_optimizer": {
+    "type": "string",
+    "default": "",
+    "description": "提示词优化节点 ID；留空关闭。"
+  },
+  "personas": {
+    "type": "list",
+    "default": [],
+    "description": "人设 JSON 字符串列表；字段为 id、name、base_prompt、references。"
+  },
+  "active_persona": {
+    "type": "string",
+    "default": "",
+    "description": "当前人设 ID。"
+  },
+  "allowed_users": {
+    "type": "list",
+    "default": [],
+    "description": "不限次数用户 ID 列表。"
+  },
+  "usable_users": {
+    "type": "list",
+    "default": [],
+    "description": "可使用插件的用户 ID 白名单；留空表示不限制。"
+  },
+  "blocked_users": {
+    "type": "list",
+    "default": [],
+    "description": "拒绝使用插件的用户 ID 黑名单。"
+  },
+  "admin_only_management": {
+    "type": "bool",
+    "default": true,
+    "description": "是否仅允许注入的管理员执行切换与预设管理命令。"
+  },
+  "presets": {
+    "type": "list",
+    "default": [],
+    "description": "预设 JSON 字符串列表；字段为 name、prompt。"
+  },
+  "reference_hosts": {
+    "type": "list",
+    "default": [],
+    "description": "可选的参考图片精确主机 allowlist；需要配置图片来源 HTTPS host。"
+  },
+  "llm_tool_enabled": {
+    "type": "bool",
+    "default": false,
+    "description": "是否向 LLM 注册 omnidraw_draw 工具；工具仅在当前会话和权限验证通过后发送媒体。"
+  },
+  "optimizer_enabled": {
+    "type": "bool",
+    "default": false,
+    "description": "是否调用配置的优化节点重写提示词。"
+  },
+  "max_reference_images": {
+    "type": "int",
+    "default": 8,
+    "description": "每次请求最多参考图数量。"
+  },
+  "max_prompt_chars": {
+    "type": "int",
+    "default": 4000,
+    "description": "单次提示词最大字符数。"
+  },
+  "daily_limit": {
+    "type": "int",
+    "default": 0,
+    "description": "每用户每日图片请求上限；0 表示不限制。"
+  },
+  "cache_max_mb": {
+    "type": "int",
+    "default": 512,
+    "description": "插件私有媒体缓存上限。"
+  },
+  "cache_ttl_hours": {
+    "type": "int",
+    "default": 24,
+    "description": "缓存文件最长保留小时数。"
+  },
+  "cache_directory": {
+    "type": "string",
+    "default": "omnidraw_cache",
+    "description": "插件数据目录下的缓存子目录名，只允许单个安全路径段。"
+  },
+  "poll_interval": {
+    "type": "float",
+    "default": 0.0,
+    "description": "视频任务轮询间隔秒数；0 表示禁用轮询。"
+  },
+  "polling_timeout_seconds": {
+    "type": "int",
+    "default": 180,
+    "description": "视频任务最大轮询等待秒数。"
+  },
+  "polling_max_attempts": {
+    "type": "int",
+    "default": 90,
+    "description": "视频任务最多轮询次数。"
+  }
+}

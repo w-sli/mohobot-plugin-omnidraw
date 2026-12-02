@@ -1,0 +1,11 @@
+name: omnidraw
+author: w-sli
+display_name: 万象画卷（Mohobot）
+version: 0.1.0
+description: 文生图、图生图、GIF、视频与人设自拍的 Mohobot 适配插件
+repo: https://github.com/w-sli/mohobot-plugin-omnidraw
+license: MIT
+api_version: 1
+mohobot_version: ">=0.1.0"
+tags: [image-generation, drawing, gif, video, selfie]
+entry: main.py

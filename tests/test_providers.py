@@ -1,0 +1,390 @@
+"""Offline protocol and transport-safety tests for OmniDraw providers."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import gzip
+import json
+import struct
+import sys
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import aiohttp
+import pytest
+
+from omnidraw_core import providers
+from omnidraw_core.providers import Media, ProviderError
+
+
+# Small structurally valid one-pixel PNG and GIF fixtures; no network/files.
+def _png() -> bytes:
+    signature = b"\x89PNG\r\n\x1a\n"
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        body = kind + payload
+        return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+    return signature + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00")) + chunk(b"IEND", b"")
+
+
+_GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+
+
+def _json(payload: Any) -> bytes:
+    return json.dumps(payload).encode()
+
+
+class FakeContent:
+    def __init__(self, raw: bytes):
+        self.raw = raw
+
+    async def iter_chunked(self, size: int):
+        for offset in range(0, len(self.raw), max(size // 2, 1)):
+            yield self.raw[offset : offset + max(size // 2, 1)]
+
+
+class FakeResponse:
+    def __init__(self, raw: bytes, status: int = 200, headers: dict[str, str] | None = None):
+        self.status = status
+        self.headers = headers or {"Content-Length": str(len(raw))}
+        self.content = FakeContent(raw)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+
+@dataclass
+class FakeSession:
+    responses: list[FakeResponse]
+    calls: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
+
+    def request(self, method: str, url: str, **kwargs: Any):
+        self.calls.append((method, url, kwargs))
+        if not self.responses:
+            raise AssertionError("unexpected HTTP request")
+        return self.responses.pop(0)
+
+
+@dataclass
+class Node:
+    kind: str = "openai_image"
+    url: str = "https://provider.example/v1"
+    key: str = "secret-test-key"
+    model: str = "image-model"
+    timeout: float = 10.0
+    poll_url: str | None = None
+    poll_interval: float = 0.05
+    result_hosts: frozenset[str] = frozenset()
+
+
+def _session(*payloads: Any) -> FakeSession:
+    return FakeSession([FakeResponse(_json(item)) for item in payloads])
+
+
+def test_new_session_has_verified_public_resolver_and_no_proxy_or_cookies():
+    async def run():
+        session = providers.new_session()
+        try:
+            assert session.trust_env is False
+            assert session.auto_decompress is False
+            assert isinstance(session.cookie_jar, aiohttp.DummyCookieJar)
+            assert session.connector.use_dns_cache is False
+            assert session.connector._resolver.__class__.__name__ == "_PublicResolver"
+            assert session.connector._resolver._delegate is not None
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_real_unapproved_session_is_rejected():
+    async def run():
+        async with aiohttp.ClientSession() as session:
+            with pytest.raises(ProviderError, match="new_session"):
+                await providers.fetch_image(session, "https://images.example/a.png", ["images.example"])
+
+    asyncio.run(run())
+
+
+def test_resolver_rejects_mixed_public_and_private_dns_results():
+    class Resolver:
+        async def resolve(self, _host: str, _port: int, _family: int):
+            return [
+                {"host": "8.8.8.8"},
+                {"host": "127.0.0.1"},
+            ]
+
+        async def close(self):
+            pass
+
+    async def run():
+        resolver = providers._PublicResolver()
+        resolver._delegate = Resolver()
+        with pytest.raises(OSError, match="non-global"):
+            await resolver.resolve("mixed.example", 443)
+        await resolver.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://provider.example/v1",
+        "https://user:pass@provider.example/v1",
+        "https://127.0.0.1/v1",
+        "https://2130706433/v1",
+        "https://provider.example:444/v1",
+        "https://provider.example/v1#fragment",
+        "https://provider.example\\@attacker.example/v1",
+    ],
+)
+def test_invalid_provider_url_is_rejected_before_io(url: str):
+    async def run():
+        session = FakeSession([])
+        with pytest.raises(ProviderError):
+            await providers.fetch_image(session, url, ["provider.example"])
+        assert not session.calls
+
+    asyncio.run(run())
+
+
+def test_openai_generation_derives_images_path_and_validates_gif():
+    async def run():
+        session = _session({"data": [{"b64_json": base64.b64encode(_GIF).decode()}]})
+        node = Node(url="https://provider.example/v1/chat/completions")
+        media = await providers.generate(session, node, "gif", "a pixel", [], {"size": "1024x1024", "ignored": "drop"})
+        assert media == Media("image", _GIF, "gif", "image-model")
+        method, url, kwargs = session.calls[0]
+        assert (method, url) == ("POST", "https://provider.example/v1/images/generations")
+        assert kwargs["allow_redirects"] is False
+        assert kwargs["json"]["size"] == "1024x1024"
+        assert "ignored" not in kwargs["json"]
+        assert kwargs["headers"]["Authorization"] == "Bearer secret-test-key"
+
+    asyncio.run(run())
+
+
+def test_openai_edit_upload_is_multipart_and_maps_path():
+    async def run():
+        session = _session({"data": [{"b64_json": base64.b64encode(_png()).decode()}]})
+        node = Node(url="https://provider.example/v1/images/generations")
+        media = await providers.generate(session, node, "edit", "edit this", [_png()], {})
+        assert media.extension == "png"
+        method, url, kwargs = session.calls[0]
+        assert (method, url) == ("POST", "https://provider.example/v1/images/edits")
+        assert kwargs["data"] is not None
+        assert "json" not in kwargs
+
+    asyncio.run(run())
+
+
+def test_generated_image_url_uses_exact_allowlist_and_sends_no_key():
+    async def run():
+        session = _session(
+            {"data": [{"url": "https://cdn.example/image.png"}]},
+        )
+        session.responses.append(FakeResponse(_png()))
+        node = Node(result_hosts=frozenset({"cdn.example"}))
+        media = await providers.generate(session, node, "image", "a pixel", [], {})
+        assert media.data == _png()
+        assert session.calls[1][0] == "GET"
+        assert session.calls[1][2]["headers"] == {}
+        assert all("Authorization" not in call[2]["headers"] for call in session.calls[1:])
+
+    asyncio.run(run())
+
+
+def test_generated_image_url_disallowed_hostname_does_not_fetch():
+    async def run():
+        session = _session({"data": [{"url": "https://evil.example/image.png"}]})
+        with pytest.raises(ProviderError, match="disallowed"):
+            await providers.generate(session, Node(), "image", "a pixel", [], {})
+        assert len(session.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_redirect_and_http_error_are_sanitized():
+    async def run():
+        redirect = FakeSession([FakeResponse(b"leaked body", 302, {"Location": "https://evil.example"})])
+        with pytest.raises(ProviderError, match="redirects") as exc:
+            await providers.fetch_image(redirect, "https://images.example/x.png", ["images.example"])
+        assert "leaked" not in str(exc.value)
+
+        failure = FakeSession([FakeResponse(b"private key text", 500)])
+        with pytest.raises(ProviderError) as exc:
+            await providers.fetch_image(failure, "https://images.example/x.png", ["images.example"])
+        assert "private" not in str(exc.value)
+
+    asyncio.run(run())
+
+
+def test_fetch_requires_exact_host_allowlist_and_valid_image_signature():
+    async def run():
+        with pytest.raises(ProviderError, match="host"):
+            await providers.fetch_image(FakeSession([]), "https://images.example/x.png", ["example"])
+        fake = FakeSession([FakeResponse(b"<svg><script>x</script></svg>")])
+        with pytest.raises(ProviderError, match="unsupported"):
+            await providers.fetch_image(fake, "https://images.example/x.svg", ["images.example"])
+
+    asyncio.run(run())
+
+
+def test_compressed_json_is_bounded_and_decoded():
+    async def run():
+        compressed = gzip.compress(_json({"data": [{"b64_json": base64.b64encode(_png()).decode()}]}))
+        response = FakeResponse(compressed, headers={"Content-Length": str(len(compressed)), "Content-Encoding": "gzip"})
+        session = FakeSession([response])
+        status, raw, headers = await providers._request(session, "POST", "https://provider.example/v1", timeout=5)
+        assert status == 200
+        assert json.loads(raw)["data"]
+        assert headers["Content-Encoding"] == "identity"
+
+    asyncio.run(run())
+
+
+def test_gzip_decompression_bomb_is_stopped_at_output_bound():
+    bomb = gzip.compress(b"x" * 100_000)
+    with pytest.raises(ProviderError, match="too large"):
+        providers._decode_http_body(bomb, {"Content-Encoding": "gzip"}, 1024)
+
+
+def test_openai_chat_extracts_base64_image_and_encodes_references():
+    async def run():
+        session = _session({"choices": [{"message": {"content": [
+            {"type": "text", "text": "done"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(_png()).decode()}},
+        ]}}]})
+        node = Node(kind="openai_chat", url="https://provider.example/v1")
+        media = await providers.generate(session, node, "edit", "modify", [_png()], {})
+        assert media.data == _png()
+        message = session.calls[0][2]["json"]["messages"][0]["content"]
+        assert message[1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+    asyncio.run(run())
+
+
+def test_openai_chat_accepts_chat_completions_images_array_url():
+    async def run():
+        session = _session(
+            {"choices": [{"message": {"images": [{"image_url": {"url": "https://provider.example/x.png"}}]}}]},
+        )
+        session.responses.append(FakeResponse(_png()))
+        media = await providers.generate(session, Node(kind="openai_chat"), "image", "a pixel", [], {})
+        assert media.data == _png()
+
+    asyncio.run(run())
+
+
+def test_gemini_native_inline_data_and_generate_content_contract():
+    async def run():
+        session = _session({"candidates": [{"content": {"parts": [
+            {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(_png()).decode()}},
+        ]}}]})
+        node = Node(kind="gemini_official", url="https://generativelanguage.example/v1/models/image:generateContent")
+        media = await providers.generate(session, node, "image", "paint", [_png()], {"aspect_ratio": "1:1"})
+        assert media.data == _png()
+        method, url, kwargs = session.calls[0]
+        assert method == "POST" and url == node.url
+        assert kwargs["json"]["contents"][0]["parts"][1]["inlineData"]["mimeType"] == "image/png"
+        assert kwargs["json"]["generationConfig"]["imageConfig"] == {"aspectRatio": "1:1"}
+        assert kwargs["headers"]["x-goog-api-key"] == node.key
+
+    asyncio.run(run())
+
+
+def test_custom_endpoint_contract_and_image_response():
+    async def run():
+        session = _session({"media": {"kind": "image", "data": base64.b64encode(_png()).decode(), "mime_type": "image/png"}})
+        node = Node(kind="custom_endpoint", url="https://custom.example/omni")
+        media = await providers.generate(session, node, "image", "paint", [_png()], {"quality": "high"})
+        assert media.data == _png()
+        body = session.calls[0][2]["json"]
+        assert body["action"] == "generate"
+        assert body["references"] == [{"mime_type": "image/png", "data": base64.b64encode(_png()).decode()}]
+
+    asyncio.run(run())
+
+
+def test_video_submit_poll_and_content_are_same_provider():
+    async def run():
+        session = FakeSession([
+            FakeResponse(_json({"id": "job/1", "status": "queued"})),
+            FakeResponse(_json({"id": "job/1", "status": "completed"})),
+            FakeResponse(_png_video_fixture()),
+        ])
+        node = Node(kind="video", url="https://video.example/v1/videos", poll_interval=0.05)
+        media = await providers.generate(session, node, "video", "animate", [], {})
+        assert media.kind == "video" and media.extension == "mp4"
+        assert [call[0] for call in session.calls] == ["POST", "GET", "GET"]
+        assert session.calls[1][1] == "https://video.example/v1/videos/job%2F1"
+        assert session.calls[2][1] == "https://video.example/v1/videos/job%2F1/content"
+        assert session.calls[2][2]["headers"]["Authorization"] == "Bearer secret-test-key"
+
+    asyncio.run(run())
+
+
+def _png_video_fixture() -> bytes:
+    # Minimal bounded MP4 ftyp box; protocol tests intentionally do not decode.
+    return struct.pack(">I4s4s4s", 16, b"ftyp", b"isom", b"isom")
+
+
+def test_video_rejects_cross_host_content_and_invalid_poll_template():
+    async def run():
+        session = FakeSession([
+            FakeResponse(_json({"id": "job1", "status": "queued"})),
+            FakeResponse(_json({"id": "job1", "status": "completed", "content_url": "https://evil.example/video"})),
+        ])
+        node = Node(kind="video", url="https://video.example/v1/videos", poll_interval=0.05)
+        with pytest.raises(ProviderError, match="disallowed"):
+            await providers.generate(session, node, "video", "animate", [], {})
+
+        bad = Node(kind="video", url="https://video.example/v1/videos", poll_url="https://evil.example/status/{id}")
+        bad_session = FakeSession([FakeResponse(_json({"id": "job", "status": "queued"}))])
+        with pytest.raises(ProviderError, match="poll"):
+            await providers.generate(bad_session, bad, "video", "animate", [], {})
+
+    asyncio.run(run())
+
+
+def test_optimize_openai_compatible_chat_and_video_fallback():
+    async def run():
+        session = _session({"choices": [{"message": {"content": "a sharper prompt"}}]})
+        result = await providers.optimize(session, Node(kind="openai_chat"), "a prompt")
+        assert result == "a sharper prompt"
+        assert session.calls[0][1] == "https://provider.example/v1/chat/completions"
+
+        video_node = Node(kind="video")
+        assert await providers.optimize(FakeSession([]), video_node, "keep me") == "keep me"
+
+    asyncio.run(run())
+
+
+def test_reference_validation_and_untrusted_options_are_bounded():
+    async def run():
+        for bad_ref in (b"not-an-image", b"<svg><rect/></svg>", b""):
+            with pytest.raises(ProviderError):
+                await providers.generate(FakeSession([]), Node(), "edit", "prompt", [bad_ref], {})
+        with pytest.raises(ProviderError, match="options"):
+            await providers.generate(FakeSession([]), Node(), "image", "prompt", [], {"size": ["not scalar"]})
+        with pytest.raises(ProviderError, match="prompt"):
+            await providers.generate(FakeSession([]), Node(), "image", " ", [], {})
+
+    asyncio.run(run())
+
+
+def test_compressed_content_is_signature_checked_after_decompression():
+    async def run():
+        compressed = gzip.compress(_png())
+        session = FakeSession([FakeResponse(compressed, headers={"Content-Length": str(len(compressed)), "Content-Encoding": "gzip"})])
+        result = await providers.fetch_image(session, "https://images.example/a.png", ["images.example"])
+        assert result == _png()
+
+    asyncio.run(run())
