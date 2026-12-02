@@ -1,5 +1,7 @@
 # 万象画卷（Mohobot）
 
+[![CI](https://github.com/w-sli/mohobot-plugin-omnidraw/actions/workflows/ci.yml/badge.svg)](https://github.com/w-sli/mohobot-plugin-omnidraw/actions/workflows/ci.yml)
+
 这是为 [Mohobot](https://github.com/CarefreeSongs712/mohobot) 独立实现的生图适配插件，功能设计参考公开可见的 [AstrBot OmniDraw](https://github.com/diaomin66/astrbot_plugin_omnidraw) 使用行为；本仓库不复制其 Python 源码、页面构建产物或图片。上游在检查时没有声明 OmniDraw 本体许可证；本适配代码单独采用 MIT。来源与依赖说明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 > 版本 0.1.0：实验性初始移植。与 AstrBot 版不是配置或 API 兼容包；请在测试实例验证你的 Provider 接口后再用于常驻服务。
@@ -12,7 +14,7 @@
 - `/视频 <提示词>`：调用显式配置的视频节点并等待任务完成。
 - `/人设`、`/切换人设 <ID>`：查看与切换 schema 中配置的人设。
 - `/切换链路 <text2img|selfie|gif|video> <节点ID>`：切换本次进程的活动链路。
-- 可选 LLM 工具 `omnidraw_draw`。
+- 可选 LLM 工具 `omnidraw_draw`；该开关在插件启动时注册，修改 `llm_tool_enabled` 后需重载插件生效。
 - 支持 OpenAI Images、OpenAI Chat 图片输出、Gemini 原生协议、声明式自定义 JSON 端点和 OpenAI-style 视频任务。
 
 适配不包含 AstrBot Pages。配置使用 Mohobot 包根 `_conf_schema.json` 标准表单。管理命令中的人设、链路与预设修改只作用于当前进程；配置面板不会自动写回这些运行时修改，插件重载后恢复保存的 schema 配置。
