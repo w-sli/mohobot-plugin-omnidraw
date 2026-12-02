@@ -18,6 +18,7 @@ import aiohttp
 import pytest
 
 from omnidraw_core import providers
+from omnidraw_core.config import NodeConfig
 from omnidraw_core.providers import Media, ProviderError
 
 
@@ -325,6 +326,10 @@ def test_video_submit_poll_and_content_are_same_provider():
         media = await providers.generate(session, node, "video", "animate", [], {})
         assert media.kind == "video" and media.extension == "mp4"
         assert [call[0] for call in session.calls] == ["POST", "GET", "GET"]
+        request = session.calls[0][2]
+        assert request["headers"]["Content-Type"] == "application/json"
+        assert request["json"] == {"model": "image-model", "prompt": "animate", "mode": "text"}
+        assert "data" not in request
         assert session.calls[1][1] == "https://video.example/v1/videos/job%2F1"
         assert session.calls[2][1] == "https://video.example/v1/videos/job%2F1/content"
         assert session.calls[2][2]["headers"]["Authorization"] == "Bearer secret-test-key"
@@ -335,6 +340,79 @@ def test_video_submit_poll_and_content_are_same_provider():
 def _png_video_fixture() -> bytes:
     # Minimal bounded MP4 ftyp box; protocol tests intentionally do not decode.
     return struct.pack(">I4s4s4s", 16, b"ftyp", b"isom", b"isom")
+
+
+def test_video_json_submission_includes_reference_mode_images_and_options():
+    async def run():
+        session = FakeSession([
+            FakeResponse(_json({"id": "job1", "status": "queued"})),
+            FakeResponse(_json({"data": {"status": "SUCCESS", "metadata": {"video_url": "https://video.example/out.mp4"}}})),
+            FakeResponse(_png_video_fixture()),
+        ])
+        node = Node(kind="video", url="https://video.example/v1/videos", poll_interval=0.05)
+        media = await providers.generate(session, node, "video", "animate", [_png()], {"seconds": 4})
+        assert media.kind == "video"
+        request = session.calls[0][2]
+        assert request["json"] == {
+            "model": "image-model",
+            "prompt": "animate",
+            "mode": "reference",
+            "images": [f"data:image/png;base64,{base64.b64encode(_png()).decode('ascii')}"],
+            "seconds": 4,
+        }
+        assert "data" not in request
+        assert session.calls[1][1] == "https://video.example/v1/videos/job1"
+        assert session.calls[2][1] == "https://video.example/out.mp4"
+        assert "Authorization" not in session.calls[2][2]["headers"]
+
+    asyncio.run(run())
+
+
+def test_video_explicit_multipart_compatibility_and_nested_task_aliases():
+    async def run():
+        session = FakeSession([
+            FakeResponse(_json({"data": {"task_id": "job1", "status": "SUBMITTED"}})),
+            FakeResponse(_json({"metadata": {"state": "COMPLETED", "data": {"output": "https://video.example/out.mp4"}}})),
+            FakeResponse(_png_video_fixture()),
+        ])
+        node = NodeConfig.from_dict({
+            "name": "legacy",
+            "kind": "video",
+            "url": "https://video.example/v1/videos",
+            "model": "video-model",
+            "video_protocol": "multipart",
+            "poll_interval": 0.05,
+        })
+        media = await providers.generate(session, node, "video", "animate", [], {"seconds": 5})
+        assert media.kind == "video"
+        request = session.calls[0][2]
+        assert "json" not in request
+        assert isinstance(request["data"], aiohttp.FormData)
+        assert node.video_protocol == "multipart"
+        assert session.calls[1][1] == "https://video.example/v1/videos/job1"
+        assert session.calls[2][1] == "https://video.example/out.mp4"
+
+    asyncio.run(run())
+
+
+def test_video_nested_media_url_wins_over_top_level_content_url():
+    async def run():
+        session = FakeSession([
+            FakeResponse(_json({"id": "job1", "status": "queued"})),
+            FakeResponse(_json({
+                "status": "SUCCESS",
+                "content_url": "https://video.example/v1/videos/job1/content",
+                "metadata": {"url": "https://video.example/out.mp4"},
+            })),
+            FakeResponse(_png_video_fixture()),
+        ])
+        node = Node(kind="video", url="https://video.example/v1/videos", poll_interval=0.05)
+        media = await providers.generate(session, node, "video", "go", [], {})
+        assert media.kind == "video"
+        assert session.calls[2][1] == "https://video.example/out.mp4"
+        assert "Authorization" not in session.calls[2][2]["headers"]
+
+    asyncio.run(run())
 
 
 def test_video_rejects_cross_host_content_and_invalid_poll_template():

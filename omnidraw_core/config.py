@@ -149,6 +149,12 @@ class NodeConfig:
         return float(self.timeout_seconds)
 
     @property
+    def video_protocol(self) -> str:
+        """Select the video submission wire format (JSON by default)."""
+        value = self.extra.get("video_protocol", "json")
+        return value.strip().lower() if isinstance(value, str) else "json"
+
+    @property
     def poll_url(self) -> str:
         return str(self.extra.get("poll_url", ""))
 

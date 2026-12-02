@@ -957,6 +957,66 @@ async def _custom_generate(
     raise ProviderError("The provider returned no media.")
 
 
+def _video_payload_objects(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return known task-envelope objects in precedence order, bounded in depth."""
+    found: list[dict[str, Any]] = []
+    pending: list[tuple[dict[str, Any], int]] = [(payload, 0)]
+    seen: set[int] = set()
+    while pending:
+        current, depth = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        found.append(current)
+        if depth >= 5:
+            continue
+        for key in ("data", "metadata", "result", "task"):
+            value = current.get(key)
+            if isinstance(value, dict):
+                pending.append((value, depth + 1))
+            elif isinstance(value, list) and value and isinstance(value[0], dict):
+                pending.append((value[0], depth + 1))
+    return found
+
+
+def _video_task_id(payload: dict[str, Any]) -> str | None:
+    for item in _video_payload_objects(payload):
+        for key in ("id", "task_id", "taskId"):
+            value = item.get(key)
+            if isinstance(value, str) and value and len(value) <= 512:
+                return value
+    return None
+
+
+def _video_status(payload: dict[str, Any]) -> str:
+    # Nested task fields win over envelope status such as "ok"/"success".
+    objects = _video_payload_objects(payload)
+    for item in objects[1:] + objects[:1]:
+        for key in ("status", "task_status", "state"):
+            value = item.get(key)
+            if value is None or isinstance(value, (dict, list, bool)):
+                continue
+            status = str(value).strip().upper()
+            if status and not (item is payload and status in {"OK", "TRUE", "FALSE"}):
+                return status
+    return ""
+
+
+def _video_result(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return ``(media_url, content_url)``; a real media URL wins over content."""
+    objects = _video_payload_objects(payload)
+    for item in objects:
+        for key in ("video_url", "url", "output", "result_url", "download_url"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip(), None
+    for item in objects:
+        content_url = item.get("content_url")
+        if isinstance(content_url, str) and content_url.strip():
+            return None, content_url.strip()
+    return None, None
+
+
 async def _video_generate(
     session: Any, node: Any, prompt: str, references: list[tuple[bytes, str, str]], options: Any
 ) -> Media:
@@ -965,29 +1025,68 @@ async def _video_generate(
     headers = _bearer(node)
     timeout = _node_timeout(node)
     opts = _options_for_video(options)
-    form = aiohttp.FormData()
-    form.add_field("model", model)
-    form.add_field("prompt", prompt)
-    for key, value in opts.items():
-        form.add_field(key, str(value))
-    _multipart_refs(form, references, field="input_reference")
-    _, raw, _ = await _request(session, "POST", base, timeout=timeout, headers=headers, data=form)
+    protocol = getattr(node, "video_protocol", "json")
+    if not isinstance(protocol, str):
+        protocol = "json"
+    protocol = protocol.strip().lower()
+    if protocol not in {"json", "multipart"}:
+        raise ProviderError("Unsupported video protocol.")
+
+    if protocol == "multipart":
+        # Explicit legacy compatibility only. Do not retry by switching formats:
+        # providers may create a task before a proxy returns an ambiguous error.
+        form = aiohttp.FormData()
+        form.add_field("model", model)
+        form.add_field("prompt", prompt)
+        for key, value in opts.items():
+            form.add_field(key, str(value))
+        _multipart_refs(form, references, field="input_reference")
+        _, raw, _ = await _request(session, "POST", base, timeout=timeout, headers=headers, data=form)
+    else:
+        body: dict[str, Any] = {
+            "model": model,
+            "prompt": prompt,
+            "mode": "reference" if references else "text",
+        }
+        if references:
+            body["images"] = [
+                f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+                for raw, _ext, mime in references
+            ]
+        body.update(opts)
+        _, raw, _ = await _request(
+            session,
+            "POST",
+            base,
+            timeout=timeout,
+            headers={**headers, "Content-Type": "application/json"},
+            json_body=body,
+        )
     task = _decode_json(raw)
-    task_id = task.get("id") or task.get("task_id") or task.get("taskId")
-    if not isinstance(task_id, str) or not task_id or len(task_id) > 512:
+    task_id = _video_task_id(task)
+    status = _video_status(task)
+    direct_url, direct_content_url = _video_result(task)
+    if task_id is None:
         # Some providers finish very short jobs in the submit response and
         # return the media URL directly instead of a task id.
-        for key in ("url", "video_url", "download_url"):
-            direct_url = task.get(key)
-            if isinstance(direct_url, str):
-                return await _download_result(
-                    session,
-                    direct_url,
-                    allowed_hosts=_node_hosts(node, provider_host),
-                    expected_kind="video",
-                    timeout=timeout,
-                    model=model,
-                )
+        if direct_url is not None:
+            return await _download_result(
+                session,
+                direct_url,
+                allowed_hosts=_node_hosts(node, provider_host),
+                expected_kind="video",
+                timeout=timeout,
+                model=model,
+            )
+        if direct_content_url is not None and status in {"COMPLETED", "COMPLETE", "SUCCEEDED", "SUCCESS", "DONE"}:
+            content_url, content_host = _https_url(direct_content_url)
+            if content_host != provider_host:
+                raise ProviderError("The video provider returned a disallowed content host.")
+            _, video, headers_out = await _request(
+                session, "GET", content_url, timeout=timeout, headers=headers, max_bytes=MAX_MEDIA_BYTES,
+            )
+            video = _decode_http_body(video, headers_out, MAX_MEDIA_BYTES)
+            return _media_from_bytes(video, "video", model)
         raise ProviderError("The video provider returned an invalid task.")
 
     configured_poll = getattr(node, "poll_url", None)
@@ -1018,11 +1117,13 @@ async def _video_generate(
     deadline = time.monotonic() + poll_timeout
     state_payload = task
     attempts = 0
+    terminal_success = {"COMPLETED", "COMPLETE", "SUCCEEDED", "SUCCESS", "DONE"}
+    terminal_failure = {"FAILED", "FAIL", "FAILURE", "CANCELLED", "CANCELED", "ERROR", "EXPIRED"}
     while True:
-        status = str(state_payload.get("status", "")).lower()
-        if status in {"completed", "complete", "succeeded", "success", "done"}:
+        status = _video_status(state_payload)
+        if status in terminal_success:
             break
-        if status in {"failed", "cancelled", "canceled", "error", "expired"}:
+        if status in terminal_failure:
             raise ProviderError("Video generation failed.")
         remaining = deadline - time.monotonic()
         if remaining <= 0 or attempts >= poll_max_attempts:
@@ -1038,14 +1139,13 @@ async def _video_generate(
         state_payload = _decode_json(raw)
 
     allowed = _node_hosts(node, provider_host)
-    result_url = state_payload.get("url") or state_payload.get("video_url") or state_payload.get("download_url")
-    if isinstance(result_url, str):
-        return await _download_result(session, result_url, allowed_hosts=allowed, expected_kind="video", timeout=timeout, model=model)
+    result_url, task_content_url = _video_result(state_payload)
+    if result_url is not None:
+        return await _download_result(
+            session, result_url, allowed_hosts=allowed, expected_kind="video", timeout=timeout, model=model,
+        )
 
-    # OpenAI-style content endpoint: same exact provider origin, explicitly
-    # configured via the submit URL's /videos path, and authenticated only to
-    # that same provider. Redirects remain disabled.
-    task_content_url = state_payload.get("content_url")
+    # Content endpoints must stay on the authenticated provider origin.
     if task_content_url is not None:
         content_url, content_host = _https_url(task_content_url)
         if content_host != provider_host:
