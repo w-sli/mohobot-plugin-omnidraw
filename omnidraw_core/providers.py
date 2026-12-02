@@ -605,14 +605,54 @@ def _chat_url(base: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, path or "/chat/completions", parts.query, ""))
 
 
+def _aspect_ratio_to_size(value: Any, *, long_side: int = 1024) -> str:
+    """Convert an ``aspect_ratio`` such as ``16:9`` into a ``WxH`` size string.
+
+    The standard Images API rejects ``aspect_ratio``, so the same public
+    convention as the upstream adapter is applied: the long side is 1024 and
+    both sides are rounded to multiples of 16. Unparseable input returns "".
+    """
+    text = str(value or "").strip().replace("/", ":")
+    if ":" in text:
+        parts = text.split(":")
+        if len(parts) != 2:
+            return ""
+        try:
+            width_ratio = float(parts[0].strip())
+            height_ratio = float(parts[1].strip())
+        except ValueError:
+            return ""
+    else:
+        try:
+            width_ratio, height_ratio = float(text), 1.0
+        except ValueError:
+            return ""
+    if not (width_ratio > 0 and height_ratio > 0):
+        return ""
+
+    def round16(number: float) -> int:
+        return max(16, int(round(number / 16.0)) * 16)
+
+    if width_ratio >= height_ratio:
+        return f"{long_side}x{round16(long_side * height_ratio / width_ratio)}"
+    return f"{round16(long_side * width_ratio / height_ratio)}x{long_side}"
+
+
 def _options_for_images(options: Any) -> dict[str, Any]:
-    return _safe_options(
+    opts = _safe_options(
         options,
         {
             "size", "quality", "style", "background", "output_format", "n",
-            "frame_count", "frame_duration_ms", "complexity",
+            "frame_count", "frame_duration_ms", "complexity", "aspect_ratio",
         },
     )
+    ratio = opts.pop("aspect_ratio", None)
+    explicit_size = str(opts.get("size") or "").strip()
+    if ratio is not None and explicit_size.lower() in {"", "auto"}:
+        size = _aspect_ratio_to_size(ratio)
+        if size:
+            opts["size"] = size
+    return opts
 
 
 def _options_for_video(options: Any) -> dict[str, Any]:
@@ -702,9 +742,24 @@ async def _openai_image(
     headers = _bearer(node)
     timeout = _node_timeout(node)
     opts = _options_for_images(options)
-    body = {"model": model, "prompt": prompt, **opts}
-    target = _image_url(base, editing=bool(references))
-    if references:
+    body: dict[str, Any] = {"model": model, "prompt": prompt, "n": 1, **opts}
+    explicit_generations = urlsplit(base).path.rstrip("/").lower().endswith("/images/generations")
+    if references and explicit_generations:
+        # Parity with the upstream adapter: an explicitly configured
+        # generations endpoint keeps its URL and receives JSON with
+        # `image`/`image2` data URIs. Only a bare base URL is rewritten to the
+        # multipart edits endpoint, because relays often implement just one of
+        # the two routes.
+        for index, (raw, _ext, mime) in enumerate(references[:3], 1):
+            body["image" if index == 1 else f"image{index}"] = (
+                f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+            )
+        _, raw, _ = await _request(
+            session, "POST", base, timeout=timeout, headers=headers, json_body=body,
+            max_bytes=MAX_EMBEDDED_RESPONSE_BYTES,
+        )
+    elif references:
+        target = _image_url(base, editing=True)
         form = aiohttp.FormData()
         for key, value in body.items():
             form.add_field(key, str(value))
@@ -717,7 +772,7 @@ async def _openai_image(
         )
     else:
         _, raw, _ = await _request(
-            session, "POST", target, timeout=timeout, headers=headers, json_body=body,
+            session, "POST", _image_url(base, editing=False), timeout=timeout, headers=headers, json_body=body,
             max_bytes=MAX_EMBEDDED_RESPONSE_BYTES,
         )
     payload = _decode_json(raw, MAX_EMBEDDED_RESPONSE_BYTES)
@@ -806,7 +861,17 @@ async def _openai_chat(
         for raw, _ext, mime in references:
             encoded = base64.b64encode(raw).decode("ascii")
             content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
-    body: dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": content}], "modalities": ["image", "text"]}
+    body: dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": content}]}
+    # `modalities` is an extension used by image-capable chat models; strict
+    # OpenAI-compatible relays reject unknown fields, so it is opt-in per node.
+    extra = getattr(node, "extra", None)
+    modalities = extra.get("modalities") if isinstance(extra, Mapping) else None
+    if (
+        isinstance(modalities, list)
+        and 0 < len(modalities) <= 4
+        and all(isinstance(item, str) and item.strip() for item in modalities)
+    ):
+        body["modalities"] = [item.strip() for item in modalities]
     body.update(_safe_options(options, {"temperature", "top_p", "max_tokens", "max_completion_tokens", "seed"}))
     _, raw, _ = await _request(
         session,
@@ -1017,6 +1082,21 @@ def _video_result(payload: dict[str, Any]) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _video_task_paths(base: str, task_id: str) -> tuple[str, str]:
+    """Derive ``(poll_path, content_path)`` for the configured submit URL.
+
+    URLs that already end at a task collection (``/videos`` or
+    ``/videos/generations``) get ``/{id}`` appended, which is how the upstream
+    AstrBot adapter addresses these endpoints; a bare base URL keeps the
+    ``/videos/{id}`` convention.
+    """
+    quoted = quote(task_id, safe="")
+    path = urlsplit(base).path.rstrip("/")
+    if path.endswith("/videos") or path.endswith("/generations"):
+        return f"{path}/{quoted}", f"{path}/{quoted}/content"
+    return f"{path}/videos/{quoted}", f"{path}/videos/{quoted}/content"
+
+
 async def _video_generate(
     session: Any, node: Any, prompt: str, references: list[tuple[bytes, str, str]], options: Any
 ) -> Media:
@@ -1090,6 +1170,7 @@ async def _video_generate(
         raise ProviderError("The video provider returned an invalid task.")
 
     configured_poll = getattr(node, "poll_url", None)
+    poll_path, content_path = _video_task_paths(base, task_id)
     if configured_poll:
         poll_template, poll_host = _https_url(configured_poll)
         if poll_host != provider_host or "{id}" not in poll_template:
@@ -1097,12 +1178,7 @@ async def _video_generate(
         poll_url = poll_template.replace("{id}", quote(task_id, safe=""))
     else:
         parts = urlsplit(base)
-        path = parts.path.rstrip("/")
-        if path.endswith("/videos"):
-            path = f"{path}/{quote(task_id, safe='')}"
-        else:
-            path = f"{path}/videos/{quote(task_id, safe='')}"
-        poll_url = urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+        poll_url = urlunsplit((parts.scheme, parts.netloc, poll_path, parts.query, ""))
 
     try:
         poll_timeout = float(getattr(node, "poll_timeout", timeout))
@@ -1117,6 +1193,7 @@ async def _video_generate(
     deadline = time.monotonic() + poll_timeout
     state_payload = task
     attempts = 0
+    consecutive_errors = 0
     terminal_success = {"COMPLETED", "COMPLETE", "SUCCEEDED", "SUCCESS", "DONE"}
     terminal_failure = {"FAILED", "FAIL", "FAILURE", "CANCELLED", "CANCELED", "ERROR", "EXPIRED"}
     while True:
@@ -1135,8 +1212,17 @@ async def _video_generate(
             interval = 2.0
         interval = max(0.05, min(MAX_POLL_INTERVAL_SECONDS, interval))
         await asyncio.sleep(min(interval, remaining))
-        _, raw, _ = await _request(session, "GET", poll_url, timeout=min(timeout, max(0.1, deadline - time.monotonic())), headers=headers)
-        state_payload = _decode_json(raw)
+        try:
+            _, raw, _ = await _request(session, "GET", poll_url, timeout=min(timeout, max(0.1, deadline - time.monotonic())), headers=headers)
+            state_payload = _decode_json(raw)
+        except ProviderError:
+            # A failed poll does not cancel the remote job; tolerate a few
+            # consecutive failures the way upstream does before giving up.
+            consecutive_errors += 1
+            if consecutive_errors >= 3:
+                raise
+            continue
+        consecutive_errors = 0
 
     allowed = _node_hosts(node, provider_host)
     result_url, task_content_url = _video_result(state_payload)
@@ -1152,11 +1238,6 @@ async def _video_generate(
             raise ProviderError("The video provider returned a disallowed content host.")
     else:
         parts = urlsplit(base)
-        path = parts.path.rstrip("/")
-        if path.endswith("/videos"):
-            content_path = f"{path}/{quote(task_id, safe='')}/content"
-        else:
-            content_path = f"{path}/videos/{quote(task_id, safe='')}/content"
         content_url = urlunsplit((parts.scheme, parts.netloc, content_path, parts.query, ""))
     _, video, headers_out = await _request(session, "GET", content_url, timeout=timeout, headers=headers, max_bytes=MAX_MEDIA_BYTES)
     video = _decode_http_body(video, headers_out, MAX_MEDIA_BYTES)

@@ -175,13 +175,67 @@ def test_openai_generation_derives_images_path_and_validates_gif():
 def test_openai_edit_upload_is_multipart_and_maps_path():
     async def run():
         session = _session({"data": [{"b64_json": base64.b64encode(_png()).decode()}]})
-        node = Node(url="https://provider.example/v1/images/generations")
+        node = Node(url="https://provider.example/v1")
         media = await providers.generate(session, node, "edit", "edit this", [_png()], {})
         assert media.extension == "png"
         method, url, kwargs = session.calls[0]
         assert (method, url) == ("POST", "https://provider.example/v1/images/edits")
         assert kwargs["data"] is not None
         assert "json" not in kwargs
+
+    asyncio.run(run())
+
+
+def test_openai_explicit_generations_with_references_keeps_json_image_fields():
+    async def run():
+        session = _session({"data": [{"b64_json": base64.b64encode(_png()).decode()}]})
+        node = Node(url="https://provider.example/v1/images/generations")
+        media = await providers.generate(session, node, "edit", "edit this", [_png()], {})
+        assert media.extension == "png"
+        method, url, kwargs = session.calls[0]
+        # Relays often implement only the generations route; do not rewrite it.
+        assert (method, url) == ("POST", "https://provider.example/v1/images/generations")
+        assert "data" not in kwargs
+        body = kwargs["json"]
+        assert body["image"].startswith("data:image/png;base64,")
+        assert body["n"] == 1
+
+    asyncio.run(run())
+
+
+def test_openai_image_aspect_ratio_converts_to_size_only_without_explicit_size():
+    async def run():
+        session = _session({"data": [{"b64_json": base64.b64encode(_png()).decode()}]})
+        node = Node()
+        await providers.generate(session, node, "image", "paint", [], {"aspect_ratio": "16:9"})
+        body = session.calls[0][2]["json"]
+        assert body["size"] == "1024x576"
+        assert "aspect_ratio" not in body
+
+        session = _session({"data": [{"b64_json": base64.b64encode(_png()).decode()}]})
+        await providers.generate(session, node, "image", "paint", [], {"aspect_ratio": "16:9", "size": "512x512"})
+        body = session.calls[0][2]["json"]
+        assert body["size"] == "512x512"
+        assert "aspect_ratio" not in body
+
+    asyncio.run(run())
+
+
+def test_openai_chat_modalities_are_opt_in_per_node():
+    async def run():
+        payload = {"choices": [{"message": {"content": [{"type": "image_url", "image_url": {"url": "https://cdn.example/a.png"}}]}}]}
+        plain = FakeSession([FakeResponse(_json(payload)), FakeResponse(_png())])
+        await providers.generate(plain, Node(kind="openai_chat", result_hosts=frozenset({"cdn.example"})), "image", "paint", [], {})
+        assert "modalities" not in plain.calls[0][2]["json"]
+
+        opted_in = FakeSession([FakeResponse(_json(payload)), FakeResponse(_png())])
+        node = NodeConfig.from_dict({
+            "name": "chat", "kind": "openai_chat",
+            "url": "https://provider.example/v1", "model": "chat-model",
+            "modalities": ["image", "text"], "result_hosts": ["cdn.example"],
+        })
+        await providers.generate(opted_in, node, "image", "paint", [], {})
+        assert opted_in.calls[0][2]["json"]["modalities"] == ["image", "text"]
 
     asyncio.run(run())
 
@@ -411,6 +465,46 @@ def test_video_nested_media_url_wins_over_top_level_content_url():
         assert media.kind == "video"
         assert session.calls[2][1] == "https://video.example/out.mp4"
         assert "Authorization" not in session.calls[2][2]["headers"]
+
+    asyncio.run(run())
+
+
+def test_video_generations_endpoint_keeps_poll_and_content_paths():
+    async def run():
+        session = FakeSession([
+            FakeResponse(_json({"id": "job1", "status": "queued"})),
+            FakeResponse(_json({"status": "completed"})),
+            FakeResponse(_png_video_fixture()),
+        ])
+        node = Node(kind="video", url="https://video.example/v1/videos/generations", poll_interval=0.05)
+        media = await providers.generate(session, node, "video", "go", [], {})
+        assert media.kind == "video"
+        assert session.calls[1][1] == "https://video.example/v1/videos/generations/job1"
+        assert session.calls[2][1] == "https://video.example/v1/videos/generations/job1/content"
+
+    asyncio.run(run())
+
+
+def test_video_poll_tolerates_transient_failures_but_gives_up_after_three():
+    async def run():
+        recovered = FakeSession([
+            FakeResponse(_json({"id": "job1", "status": "queued"})),
+            FakeResponse(b"{}", status=500),
+            FakeResponse(_json({"status": "completed"})),
+            FakeResponse(_png_video_fixture()),
+        ])
+        node = Node(kind="video", url="https://video.example/v1/videos", poll_interval=0.05)
+        assert (await providers.generate(recovered, node, "video", "go", [], {})).kind == "video"
+        assert [call[1] for call in recovered.calls].count("https://video.example/v1/videos/job1") == 2
+
+        broken = FakeSession([
+            FakeResponse(_json({"id": "job1", "status": "queued"})),
+            FakeResponse(b"{}", status=500),
+            FakeResponse(b"{}", status=500),
+            FakeResponse(b"{}", status=500),
+        ])
+        with pytest.raises(ProviderError, match="failed"):
+            await providers.generate(broken, node, "video", "go", [], {})
 
     asyncio.run(run())
 
