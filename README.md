@@ -4,7 +4,7 @@
 
 这是为 [Mohobot](https://github.com/CarefreeSongs712/mohobot) 独立实现的生图适配插件，功能设计参考公开可见的 [AstrBot OmniDraw](https://github.com/diaomin66/astrbot_plugin_omnidraw) 使用行为；本仓库不复制其 Python 源码、页面构建产物或图片。上游在检查时没有声明 OmniDraw 本体许可证；本适配代码单独采用 MIT。来源与依赖说明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
-> 版本 0.1.1：修复合法 PNG 因内嵌 SVG 元数据被误判、空 `b64_json` 未回退到 `url`，并明确 `result_hosts` 为扩展白名单。与 AstrBot 版不是配置或 API 兼容包；请在测试实例验证你的 Provider 接口后再用于常驻服务。
+> 版本 0.1.2：新增与上游一致的文字汇报（等待提示、可选成功耗时/模型）；0.1.1 修复合法 PNG 被误判为 SVG、空 `b64_json` 未回退 `url`、`result_hosts` 扩展白名单。与 AstrBot 版不是配置或 API 兼容包；请在测试实例验证你的 Provider 接口后再用于常驻服务。
 
 ## 能力
 
@@ -99,9 +99,15 @@ chain_optimizer=
 
 Provider 不同实现可能仅支持其中一部分能力；失败时插件尝试链路里的下一个节点。响应体、图片、视频均有大小和签名限制，SVG 不接受。参考图支持 `data:` URI 与白名单内的 HTTPS URL；请求不会向这些地址发送 Provider API Key。
 
+### 文字汇报
+
+- 生成开始前先发送一条等待提示：`/画`、`/gif` 使用 `draw_pending_message`（默认「🎨 收到灵感，正在绘制...」），`/自拍` 使用 `selfie_pending_message`（默认带上人设名）。两条文案都支持 `{command}`、`{prompt}`、`{ref_count}`、`{persona_name}` 占位符；留空恢复默认。
+- 成功后媒体与可选汇报在同一消息里发送：`show_generation_time` 附带生图/视频耗时，`show_request_model` 附带实际成功节点的模型名（默认都关闭）；视频完成时固定带上「🎬 视频生成完成」。
+- 失败时返回可读失败原因；视频先回“已加入队列”，完成后补发媒体。
+
 ### 与上游 AstrBot 版的差异
 
-本适配是独立实现，不包含 AstrBot Pages、人设参考图上传/排序、`/签到` 领额度、指令回复文案自定义、成功耗时/模型展示和聊天内修改人设。人设参考图可以通过 `personas[].references` 配置 HTTPS URL（受 `reference_hosts` 约束）。配额是进程内计数，不是持久化计费系统。
+本适配是独立实现，不包含 AstrBot Pages、人设参考图上传/排序、`/签到` 领额度、错误文案模板自定义和聊天内修改人设。等待文案可通过 `draw_pending_message`/`selfie_pending_message` 配置，成功后可选择显示耗时与模型。人设参考图可以通过 `personas[].references` 配置 HTTPS URL（受 `reference_hosts` 约束）。配额是进程内计数，不是持久化计费系统。
 
 ## 权限与额度
 

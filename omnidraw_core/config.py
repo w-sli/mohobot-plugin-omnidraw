@@ -106,6 +106,10 @@ def _string_list(value: Any, *, max_items: int = 10000) -> list[str]:
     return result
 
 
+DEFAULT_DRAW_PENDING_MESSAGE = "🎨 收到灵感，正在绘制..."
+DEFAULT_SELFIE_PENDING_MESSAGE = "ℹ️ 正在为「{persona_name}」生成自拍，请稍候..."
+
+
 @dataclass(slots=True)
 class NodeConfig:
     """Configuration for one image-generation service node.
@@ -256,6 +260,10 @@ class PluginConfig:
     optimizer_node: str = ""
     max_reference_images: int = 8
     max_prompt_chars: int = 4000
+    draw_pending_message: str = DEFAULT_DRAW_PENDING_MESSAGE
+    selfie_pending_message: str = DEFAULT_SELFIE_PENDING_MESSAGE
+    show_generation_time: bool = False
+    show_request_model: bool = False
     # Video polling is opt-in; zero avoids starting a polling loop.
     polling_interval_seconds: float = 0.0
     polling_timeout_seconds: int = 180
@@ -434,6 +442,12 @@ class PluginConfig:
             optimizer_node=optimizer_node,
             max_reference_images=_number(data.get("max_reference_images"), 8, minimum=0, maximum=100),
             max_prompt_chars=_number(data.get("max_prompt_chars"), 4000, minimum=1, maximum=1000000),
+            draw_pending_message=_text(data.get("draw_pending_message"), DEFAULT_DRAW_PENDING_MESSAGE, limit=500)
+            or DEFAULT_DRAW_PENDING_MESSAGE,
+            selfie_pending_message=_text(data.get("selfie_pending_message"), DEFAULT_SELFIE_PENDING_MESSAGE, limit=500)
+            or DEFAULT_SELFIE_PENDING_MESSAGE,
+            show_generation_time=_bool(data.get("show_generation_time"), False),
+            show_request_model=_bool(data.get("show_request_model"), False),
             polling_interval_seconds=_real(poll_value, 0.0, minimum=0.0, maximum=86400.0),
             polling_timeout_seconds=_number(
                 data.get("polling_timeout_seconds", polling.get("timeout", 180)),
@@ -493,6 +507,10 @@ class PluginConfig:
             "optimizer_node": self.optimizer_node,
             "max_reference_images": self.max_reference_images,
             "max_prompt_chars": self.max_prompt_chars,
+            "draw_pending_message": self.draw_pending_message,
+            "selfie_pending_message": self.selfie_pending_message,
+            "show_generation_time": self.show_generation_time,
+            "show_request_model": self.show_request_model,
             "poll_interval": self.polling_interval_seconds,
             "polling_interval_seconds": self.polling_interval_seconds,
             "polling_timeout_seconds": self.polling_timeout_seconds,

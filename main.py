@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
@@ -53,6 +54,17 @@ OPTION_VALUES = {
     "output_format": {"png", "jpeg", "jpg", "webp", "gif"},
 }
 FAILED = "生成失败，请检查节点配置或稍后重试。"
+MODE_COMMANDS = {"image": "/画", "gif": "/gif", "selfie": "/自拍", "video": "/视频"}
+VIDEO_DONE_TEXT = "🎬 视频生成完成"
+
+
+class _SafeFormat(dict):
+    """Leave unknown ``{placeholder}`` tokens intact instead of raising."""
+
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
 HELP_TEXT = (
     "📖 万象画卷（Mohobot）\n"
     "/画 [提示词] [--参数 值]\n"
@@ -233,7 +245,7 @@ class Plugin:
             return "当前对话缺少发送上下文。"
         if (kind == "private" and chat != user) or not self._allowed(user):
             return "当前用户无权生成。"
-        return await self._draw(user, (bot, kind, chat), mode, prompt.strip(), ()) or "结果已交给聊天发送队列。"
+        return await self._draw(user, (bot, kind, chat), mode, prompt.strip(), (), announce=False) or "结果已交给聊天发送队列。"
 
     def _manage(self, command, arg, user):
         cfg = self.config
@@ -430,7 +442,7 @@ class Plugin:
             if name in nodes and (nodes[name].kind == "video") == want_video
         ]
 
-    async def _draw(self, user, destination, mode, prompt, urls, overrides=None):
+    async def _draw(self, user, destination, mode, prompt, urls, overrides=None, *, announce=True):
         cfg = self.config
         if not self.session or not self._ws:
             return "插件服务尚未就绪。"
@@ -457,8 +469,10 @@ class Plugin:
         options.update(inline_options)
         if not prompt:
             return "请提供提示词。"
+        persona_name = ""
         if mode == "selfie":
             persona = cfg.personas[cfg.active_persona]
+            persona_name = persona.name or cfg.active_persona
             prompt = "\n".join(filter(None, (persona.prompt, prompt)))
             if persona.negative_prompt:
                 prompt += f"\n避免：{persona.negative_prompt}"
@@ -467,6 +481,21 @@ class Plugin:
         if not allowed:
             return "今日生成次数已用完。"
 
+        if announce and mode != "video":
+            template = cfg.selfie_pending_message if mode == "selfie" else cfg.draw_pending_message
+            pending = self._format_pending(
+                template,
+                {
+                    "command": MODE_COMMANDS.get(mode, ""),
+                    "prompt": prompt,
+                    "ref_count": len(urls),
+                    "persona_name": persona_name,
+                },
+            )
+            if pending:
+                await self._send(destination, [{"type": "text", "data": {"text": pending}}])
+
+        report: dict[str, Any] = {}
         started = False
 
         async def run():
@@ -475,7 +504,7 @@ class Plugin:
             sent = False
             try:
                 result = await self._generate(
-                    destination, mode, prompt, urls, cfg, nodes, chain, options,
+                    destination, mode, prompt, urls, cfg, nodes, chain, options, report,
                 )
                 sent = result is True
                 if sent:
@@ -514,12 +543,13 @@ class Plugin:
         task.add_done_callback(settled)
         return "视频任务已加入队列，完成后会发到当前会话。"
 
-    async def _generate(self, destination, mode, prompt, urls, cfg, nodes, chain, overrides=None) -> bool | str:
+    async def _generate(self, destination, mode, prompt, urls, cfg, nodes, chain, overrides=None, report=None) -> bool | str:
         """Return True when media was sent, otherwise a user-facing reason."""
         session = self.session
         if session is None:
             return "插件服务尚未就绪。"
         async with self.slots:
+            started_at = time.perf_counter()
             refs: list[bytes] = []
             remaining = MAX_REFERENCE_TOTAL
             for url in tuple(dict.fromkeys(urls))[: cfg.max_reference_images]:
@@ -595,11 +625,46 @@ class Plugin:
                         self.cache.save(media.data)
                     except (OSError, ValueError):
                         logger.warning("OmniDraw media cache write failed")
+                if report is not None:
+                    report["elapsed"] = time.perf_counter() - started_at
+                    report["model"] = media.model
                 encoded = base64.b64encode(media.data).decode("ascii")
-                if await self._send(destination, [{"type": media.kind, "data": {"file": f"base64://{encoded}"}}]):
+                segments = self._result_segments(cfg, mode, report or {})
+                segments.append({"type": media.kind, "data": {"file": f"base64://{encoded}"}})
+                if await self._send(destination, segments):
                     return True
                 return "生成成功但发送失败，请检查 OneBot 连接后重试。"
             return FAILED
+
+    @staticmethod
+    def _format_pending(template, values):
+        text = template.strip() if isinstance(template, str) else ""
+        if not text:
+            return ""
+        try:
+            return text.format_map(_SafeFormat(values)).strip()
+        except (KeyError, IndexError, ValueError):
+            return text
+
+    @classmethod
+    def _result_segments(cls, cfg, mode, report):
+        """Build optional text-report segments sent in the same message as media."""
+        elapsed = report.get("elapsed")
+        model = report.get("model")
+        lines = []
+        if cfg.show_generation_time and isinstance(elapsed, (int, float)):
+            label = "生成耗时" if mode == "video" else "生图耗时"
+            lines.append(f"⏱️ {label}：{max(0.0, float(elapsed)):.1f}s")
+        if cfg.show_request_model and isinstance(model, str) and model.strip():
+            lines.append(f"🤖 请求模型：{model.strip()}")
+        if mode == "video":
+            caption = VIDEO_DONE_TEXT
+            if lines:
+                caption += "\n" + "\n".join(lines)
+            return [{"type": "text", "data": {"text": caption}}]
+        if not lines:
+            return []
+        return [{"type": "text", "data": {"text": "\n".join(lines)}}]
 
     async def _send(self, destination, message):
         bot, kind, chat = destination

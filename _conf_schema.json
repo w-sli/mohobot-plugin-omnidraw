@@ -89,6 +89,26 @@
     "default": 4000,
     "description": "单次提示词最大字符数。"
   },
+  "draw_pending_message": {
+    "type": "string",
+    "default": "🎨 收到灵感，正在绘制...",
+    "description": "/画、/gif 开始生成前的等待回复；支持 {command}、{prompt}、{ref_count}、{persona_name} 占位符，留空恢复默认文案。"
+  },
+  "selfie_pending_message": {
+    "type": "string",
+    "default": "ℹ️ 正在为「{persona_name}」生成自拍，请稍候...",
+    "description": "/自拍 开始生成前的等待回复；支持 {command}、{prompt}、{ref_count}、{persona_name} 占位符，留空恢复默认文案。"
+  },
+  "show_generation_time": {
+    "type": "bool",
+    "default": false,
+    "description": "成功后在媒体消息前附带本次生成耗时。"
+  },
+  "show_request_model": {
+    "type": "bool",
+    "default": false,
+    "description": "成功后在媒体消息前附带实际成功节点使用的模型名。"
+  },
   "daily_limit": {
     "type": "int",
     "default": 0,

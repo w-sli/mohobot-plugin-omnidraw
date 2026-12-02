@@ -412,7 +412,7 @@ def test_draw_applies_inline_options_and_strips_them_from_prompt():
     plugin._ws = FakeWS()
     captured = {}
 
-    async def fake_generate(destination, mode, prompt, urls, cfg, nodes, chain, overrides):
+    async def fake_generate(destination, mode, prompt, urls, cfg, nodes, chain, overrides, report=None):
         captured.update(prompt=prompt, overrides=overrides)
         return True
 
@@ -498,3 +498,91 @@ def test_switch_rejects_nodes_of_the_wrong_kind():
         assert "v1" in listing and "n1" not in listing
     finally:
         adapter.Plugin._admins = frozenset()
+
+
+def test_draw_sends_pending_text_before_generation():
+    plugin = _plugin(_image_node_config())
+    plugin.session = object()
+    ws = FakeWS()
+    plugin._ws = ws
+
+    async def fake_generate(destination, mode, prompt, urls, cfg, nodes, chain, overrides, report=None):
+        return True
+
+    plugin._generate = fake_generate
+    result = asyncio.run(plugin._draw("100", ("bot", "private", "100"), "image", "a cat", ()))
+    assert result is None
+    assert ws.calls[0][3] == [{"type": "text", "data": {"text": "🎨 收到灵感，正在绘制..."}}]
+
+
+def test_selfie_pending_text_contains_persona_name():
+    plugin = _plugin(
+        {
+            **_image_node_config(),
+            "chain_selfie": "image",
+            "personas": [{"id": "p1", "name": "椰子", "base_prompt": "黑发", "references": []}],
+            "active_persona": "p1",
+        }
+    )
+    plugin.session = object()
+    ws = FakeWS()
+    plugin._ws = ws
+
+    async def fake_generate(destination, mode, prompt, urls, cfg, nodes, chain, overrides, report=None):
+        return True
+
+    plugin._generate = fake_generate
+    asyncio.run(plugin._draw("100", ("bot", "private", "100"), "selfie", "海边", ()))
+    text = ws.calls[0][3][0]["data"]["text"]
+    assert "椰子" in text and "自拍" in text
+
+
+def test_pending_text_is_configurable_and_unknown_placeholders_survive():
+    plugin = _plugin({"draw_pending_message": "开始 {command}：{prompt} {unknown}"})
+    assert plugin._format_pending(plugin.config.draw_pending_message, {"command": "/画", "prompt": "猫"}) == "开始 /画：猫 {unknown}"
+    assert adapter.Plugin._format_pending("", {"command": "/画"}) == ""
+    assert adapter.Plugin._format_pending("坏模板 {", {}) == "坏模板 {"
+
+
+def test_generate_attaches_optional_time_and_model_report():
+    plugin = _plugin({**_image_node_config(), "show_generation_time": True, "show_request_model": True})
+    plugin.session = object()
+    ws = FakeWS()
+    plugin._ws = ws
+
+    async def fake_generate(session, node, mode, prompt, refs, options):
+        return types.SimpleNamespace(kind="image", data=_PNG_1X1, extension="png", model="image-model")
+
+    original = adapter.generate
+    adapter.generate = fake_generate
+    try:
+        report = {}
+        node = plugin.config.nodes[0]
+        result = asyncio.run(
+            plugin._generate(
+                ("bot", "private", "100"), "image", "cat", (), plugin.config,
+                {"image": node}, [node], None, report,
+            )
+        )
+    finally:
+        adapter.generate = original
+
+    assert result is True
+    message = ws.calls[0][3]
+    assert message[0]["type"] == "text"
+    assert "生图耗时" in message[0]["data"]["text"]
+    assert "image-model" in message[0]["data"]["text"]
+    assert message[1]["type"] == "image"
+
+
+def test_result_segments_are_off_by_default_and_video_always_captioned():
+    plugin = _plugin(_image_node_config())
+    assert plugin._result_segments(plugin.config, "image", {"elapsed": 1.2, "model": "m"}) == []
+
+    plugin.config.show_generation_time = True
+    image = plugin._result_segments(plugin.config, "image", {"elapsed": 1.25, "model": "m"})
+    assert image[0]["data"]["text"] == "⏱️ 生图耗时：1.2s"
+
+    video = plugin._result_segments(plugin.config, "video", {"elapsed": 2.0, "model": "m"})
+    assert video[0]["data"]["text"].startswith("🎬 视频生成完成")
+    assert "生成耗时" in video[0]["data"]["text"]
