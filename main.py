@@ -17,6 +17,7 @@ from .omnidraw_core.providers import (
     MAX_REFERENCE_BYTES,
     MAX_REFERENCE_TOTAL,
     ProviderError,
+    VideoSubmissionError,
     fetch_image,
     generate,
     new_session,
@@ -510,7 +511,7 @@ class Plugin:
                 if sent:
                     return True
                 reason = result if isinstance(result, str) else FAILED
-                if mode == "video":
+                if mode == "video" and not report.get("delivery_unknown"):
                     await self._send(destination, reason)
                 return reason
             except Exception as exc:  # noqa: BLE001 - 单次失败不应打断消息链
@@ -519,7 +520,7 @@ class Plugin:
                     await self._send(destination, FAILED)
                 return FAILED
             finally:
-                if not sent:
+                if not sent and not report.get("video_submitted") and not report.get("delivery_unknown"):
                     self._refund(user, day)
 
         if mode != "video":
@@ -589,7 +590,9 @@ class Plugin:
             provider_mode = ("edit" if refs else "image") if mode in {"image", "selfie"} else mode
             prompt = prompt[: cfg.max_prompt_chars]
             if cfg.optimizer_enabled:
-                names = [cfg.optimizer_node] if cfg.optimizer_node else cfg.chains.get("optimizer", ())
+                names = cfg.chains.get("optimizer", ())
+                if not names and cfg.optimizer_node:
+                    names = [cfg.optimizer_node]
                 for name in names:
                     if name not in nodes:
                         continue
@@ -612,8 +615,17 @@ class Plugin:
                                                 "poll_max_attempts": cfg.polling_max_attempts})
                 try:
                     media = await generate(session, node, provider_mode, prompt, refs, options)
+                    if mode == "video" and report is not None:
+                        report["video_submitted"] = True
                     if mode == "gif" and media.extension != "gif":
                         raise ProviderError("Provider did not return a GIF")
+                except VideoSubmissionError as exc:
+                    logger.warning("OmniDraw video task on {} needs recovery: {}", node.name, exc)
+                    # Accepted and ambiguous submissions both keep the quota reservation:
+                    # the provider may have created a billable task before the response failed.
+                    if report is not None:
+                        report["video_submitted"] = True
+                    return str(exc)
                 except ProviderError as exc:
                     logger.warning("OmniDraw node {} failed: {}", node.name, exc)
                     continue
@@ -631,8 +643,13 @@ class Plugin:
                 encoded = base64.b64encode(media.data).decode("ascii")
                 segments = self._result_segments(cfg, mode, report or {})
                 segments.append({"type": media.kind, "data": {"file": f"base64://{encoded}"}})
-                if await self._send(destination, segments):
+                delivery = await self._send(destination, segments)
+                if delivery == "sent":
                     return True
+                if delivery == "unknown":
+                    if report is not None:
+                        report["delivery_unknown"] = True
+                    return "媒体已生成，但宿主未能确认是否送达；请检查会话消息后再决定是否重试。"
                 return "生成成功但发送失败，请检查 OneBot 连接后重试。"
             return FAILED
 
@@ -668,10 +685,22 @@ class Plugin:
 
     async def _send(self, destination, message):
         bot, kind, chat = destination
+        status_send = getattr(self._ws, "send_message_with_status", None)
+        if callable(status_send):
+            try:
+                result = await status_send(bot, kind, chat, message, source="plugin:omnidraw")
+            except Exception as exc:
+                logger.warning("OmniDraw send failed: {}", type(exc).__name__)
+                return "failed"
+            status = getattr(result, "status", None)
+            if status in {"sent", "failed", "blocked", "unknown"}:
+                return status
+            return "unknown"
         send = self._ws.send_group_msg if kind == "group" else self._ws.send_private_msg
         try:
             await send(bot, chat, message, source="plugin:omnidraw")
         except Exception as exc:
             logger.warning("OmniDraw send failed: {}", type(exc).__name__)
-            return False
-        return True
+            return "failed"
+        # Legacy hosts do not expose whether a message was actually dispatched.
+        return "unknown"

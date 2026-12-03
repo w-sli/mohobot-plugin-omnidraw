@@ -4,7 +4,13 @@
 
 这是为 [Mohobot](https://github.com/CarefreeSongs712/mohobot) 独立实现的生图适配插件，功能设计参考公开可见的 [AstrBot OmniDraw](https://github.com/diaomin66/astrbot_plugin_omnidraw) 使用行为；本仓库不复制其 Python 源码、页面构建产物或图片。上游在检查时没有声明 OmniDraw 本体许可证；本适配代码单独采用 MIT。来源与依赖说明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
-> 版本 0.1.2：新增与上游一致的文字汇报（等待提示、可选成功耗时/模型）；0.1.1 修复合法 PNG 被误判为 SVG、空 `b64_json` 未回退 `url`、`result_hosts` 扩展白名单。与 AstrBot 版不是配置或 API 兼容包；请在测试实例验证你的 Provider 接口后再用于常驻服务。
+> 版本 0.1.3：修复视频 JSON 提交、`mode`、轮询路径/瞬时失败重试，并对齐 OpenAI 图片与 Chat 的中转协议；同步完善发布说明。0.1.2 新增与上游一致的文字汇报（等待提示、可选成功耗时/模型）；0.1.1 修复合法 PNG 被误判为 SVG、空 `b64_json` 未回退 `url`、`result_hosts` 扩展白名单。与 AstrBot 版不是配置或 API 兼容包；请在测试实例验证你的 Provider 接口后再用于常驻服务。
+
+## 从 0.1.2 升级
+
+- 视频默认改用 JSON。旧服务只接受 multipart 时，在视频节点对象顶层设置 `"video_protocol":"multipart"`。
+- Chat 不再默认发送 `modalities`。需要此字段的节点在对象顶层设置 `"modalities":["image","text"]`。
+- 配置了完整 `/images/generations` URL 的节点，带参考图时仍请求这一路径，最多传前 3 张。要保留旧的 edits multipart 行为，把 URL 改为版本根（例如 `https://api.example.com/v1`）或显式 `/images/edits` 地址。
 
 ## 能力
 
@@ -51,9 +57,9 @@
 
 ## 安装
 
-1. 在 Mohobot 插件市场或手工安装位置安装插件。
-2. 确认宿主环境已安装 `aiohttp>=3.9,<4`（该依赖已包含在 Mohobot 基础依赖中；独立安装时可运行 `python -m pip install 'aiohttp>=3.9,<4'`）。外置插件不会由 Mohobot 自动安装依赖。
-3. 重载插件并在管理面板配置 Provider。
+1. 索引收录后可从 Mohobot 插件市场安装；也可从 [Releases](https://github.com/w-sli/mohobot-plugin-omnidraw/releases) 下载版本 ZIP，将包根文件解压到宿主的 `data/plugins/omnidraw/`。
+2. 如宿主环境未安装 `aiohttp>=3.9,<4`，在宿主的 Python 环境执行 `python -m pip install 'aiohttp>=3.9,<4'`。Mohobot 不会替外置插件自动安装依赖。
+3. 在管理面板「插件管理 → 已安装」启用插件，配置节点和链路；手工安装后先重载插件列表。
 
 插件通过 `metadata.yaml` 声明 `api_version: 1`。插件目录、配置与私有数据由宿主管理；私有媒体缓存写在注入的 `data/plugins_data/omnidraw/<cache_directory>/` 下，默认子目录为 `omnidraw_cache`，路径始终限制在插件数据目录内。
 
@@ -65,7 +71,19 @@
 {"name":"image","kind":"openai_image","url":"https://api.example.com/v1","api_key":"REPLACE_ME","model":"image-model","enabled":true,"timeout_seconds":120,"result_hosts":["cdn.example.com"]}
 ```
 
-`kind` 可为 `openai_image`、`openai_chat`、`gemini_official`、`custom_endpoint` 或 `video`。节点的 `url` 必须为 HTTPS 公网主机，不支持 IP literal、内网地址、重定向或环境代理。生成结果默认只允许从 Provider 自身的精确主机名下载；结果图/视频域名不同（例如 CDN）时，在节点内配置 `result_hosts` 精确主机名列表，它只扩展允许列表、不会替换 Provider 主机。结果主机不在白名单时错误会给出主机名并提示该配置项；不要为不可信 Provider 扩大该白名单。
+节点字段包括 `name`/`id`、`kind`（默认 `openai_image`）、`url`、`key`/`api_key`（服务需要鉴权时填写）、`model`、`enabled`（填写 URL 和模型时默认启用）、`timeout_seconds`（默认 120）、`result_hosts`（默认空列表）。扩展字段直接写在节点对象里，不套 `extra`。`options` 是节点默认参数对象，单次命令参数优先，各协议只使用其支持的字段。
+
+视频节点示例（默认 JSON 协议）：
+
+```json
+{"name":"video","kind":"video","url":"https://video.example/v1/videos","api_key":"REPLACE_ME","model":"video-model","video_protocol":"json"}
+```
+
+把 `chain_video` 设为 `video`，在**插件全局表单**将 `poll_interval` 设为正数（例如 `2`），否则 `/视频` 不会提交任务。`url` 必须填写完整提交地址。只接受 multipart 的旧服务可设置 `"video_protocol":"multipart"`。可选的 `poll_url` 必须是 Provider 同源 HTTPS URL 且含 `{id}`，例如 `https://video.example/v1/videos/{id}`。不填写时从提交地址推导任务 URL；未返回结果地址时，默认从提交地址推导出的任务路径加 `/content` 下载。
+
+全局默认值：`poll_interval: 0`（禁用视频提交）、`polling_timeout_seconds: 180`、`polling_max_attempts: 90`、`max_reference_images: 8`、`max_prompt_chars: 4000`、`daily_limit: 0`（不限次数）、`cache_max_mb: 512`、`cache_ttl_hours: 24`、`cache_directory: omnidraw_cache`。`optimizer_enabled`、`llm_tool_enabled`、`show_generation_time` 和 `show_request_model` 默认均为 `false`。开启优化时在 `chain_optimizer` 填写逗号分隔的优化节点链，按顺序尝试；`/切换链路 副脑 <节点ID>` 会改变实际使用顺序。视频连续三次轮询请求失败即停止，不会向备用节点重复提交已接受的任务；轮询次数与等待时间也分别受配置限制，且有效轮询等待上限还受节点 `timeout_seconds` 约束。
+
+`kind` 可为 `openai_image`、`openai_chat`、`gemini_official`、`custom_endpoint` 或 `video`。节点的 `url` 必须为 HTTPS 公网主机，不支持 IP literal、内网地址、重定向或环境代理。生成结果默认只允许从 Provider 自身的精确主机名下载；结果图/视频域名不同（例如 CDN）时，在节点内配置 `result_hosts` 精确主机名列表，它只扩展允许列表、不会替换 Provider 主机。普通结果 URL 的主机不在白名单时，请核对 Provider 的结果域名和 `result_hosts`；图片请求失败的日志会给出主机名，已提交的视频则优先提示按任务 ID 核查。不要为不可信 Provider 扩大该白名单。
 
 链路字段用逗号分隔 ID，例如：
 
@@ -77,7 +95,7 @@ chain_video=video
 chain_optimizer=
 ```
 
-参考图片只会从消息图片段读取。OneBot 回传的 `data:` URI（base64 图片，或宿主通过 `get_image` 归一化后的结果）直接解码使用，不经过网络；HTTP(S) 形式的 URL 则要求每个精确主机名出现在 `reference_hosts` 白名单中。插件拒绝 HTTP、IP literal、内网解析结果和重定向，也不会把 Provider API Key 发送到图片主机。
+参考图来自消息图片段，自拍还会合并当前人设的 `references`。`data:` URI 直接解码，不经过网络；HTTPS URL 的精确主机名须在 `reference_hosts` 白名单内。插件拒绝 HTTP、IP 字面量、内网解析结果和重定向，不向参考图主机发送 Provider API Key，也不读取本地图片路径。
 
 `personas` 同样是 JSON object 字符串列表，例如：
 
@@ -85,25 +103,26 @@ chain_optimizer=
 {"id":"coconut","name":"椰子","base_prompt":"固定的人物外观描述","references":[]}
 ```
 
-`presets` 使用 `{"name":"名称","prompt":"风格提示词"}`。参考图地址暂由消息中的 OneBot 图片段提供；人设 `references` 仅作为配置中的提示来源保留；当前版本不会主动读取本地路径，实际下载仍受 `reference_hosts` 白名单约束。
+`presets` 使用 `{"name":"名称","prompt":"风格提示词"}`。生成请求以 `@预设名` 开头即可使用预设。
 
 ### Provider 行为
 
-- `openai_image`：标准 Images generations/edits；可用 `size`、`quality`、`background`、`output_format` 等受限参数。
-- `openai_chat`：OpenAI-compatible Chat Completions，解析服务商返回的图片数据 URL/base64/HTTPS URL。
+- `openai_image`：标准 Images generations/edits；无参考图时发送 JSON，带参考图时默认使用 edits multipart。若节点 URL 明确以 `/images/generations` 结尾，则保留该端点并用 JSON 的 `image`/`image2` data URI 传图，最多发送 3 张。可用 `size`、`quality`、`background`、`output_format` 等受限参数；`aspect_ratio` 会转换为 OpenAI Images 接受的 `size`，显式的非 `auto` `size` 优先，`size:auto` 会允许比例转换。
+- `openai_chat`：OpenAI-compatible Chat Completions，解析结构化消息里的图片 data URI、Base64 或 HTTPS URL。需要图像输出声明的中转可在节点中设置 `"modalities":["image","text"]`；默认不发送。
 - `gemini_official`：直接请求配置中的完整 `generateContent` HTTPS endpoint，使用 Gemini inlineData 响应。
 - `custom_endpoint`：POST JSON `{action, mode, model, prompt, references, options}`；响应 `media` 对象必须包含 `kind` 和 base64 `data`/`mime_type` 或受限 HTTPS `url`。提示词优化使用 `{action:"optimize", model, prompt}` 并返回 `{prompt}`。
-- `video`：OpenAI-style multipart 提交，响应包含 `id`；随后轮询同源 task URL 或显式 `poll_url` 模板（包含 `{id}`），完成响应给出媒体 URL 或 content URL。不同服务商 API 差异较大，需以测试 Provider 验证。
+- `video`：默认提交 JSON `{model,prompt,mode}`；无参考图时 `mode` 为 `text`，有参考图时为 `reference`，并附带 `images` data URI 数组。提交和轮询支持常见的嵌套任务 ID、状态和结果字段。普通媒体 URL 下载不附带 Provider 凭据；带鉴权的 content URL 必须与提交地址同源。
 
 图片协议中 `b64_json` 为空字符串（同时给出 `url`）时按未提供处理，回退到 URL 下载。PNG 元数据/水印里内嵌的 `<svg` 文本不会被误判为 SVG；只有真正以 XML/SVG 文本开头的响应才会被拒绝。
 
-Provider 不同实现可能仅支持其中一部分能力；失败时插件尝试链路里的下一个节点。响应体、图片、视频均有大小和签名限制，SVG 不接受。参考图支持 `data:` URI 与白名单内的 HTTPS URL；请求不会向这些地址发送 Provider API Key。
+Provider 不同实现可能仅支持其中一部分能力；图片/Chat 请求失败时插件尝试链路里的下一个节点。视频在提交前遇到配置错误、或收到明确的 4xx 拒绝时可以回退；408、409、5xx、网络异常或无法确认提交状态时不会回退。已接受的任务如果轮询或下载失败，也不会向备用节点重复提交；有任务 ID 时请凭此到 Provider 任务列表核查。响应体、图片、视频均有大小和签名限制，SVG 不接受。参考图支持 `data:` URI 与白名单内的 HTTPS URL；请求不会向这些地址发送 Provider API Key。视频协议和端点形状属于服务商约定，发布前应使用脱敏的测试节点验证提交、轮询和结果下载三个请求。
 
 ### 文字汇报
 
 - 生成开始前先发送一条等待提示：`/画`、`/gif` 使用 `draw_pending_message`（默认「🎨 收到灵感，正在绘制...」），`/自拍` 使用 `selfie_pending_message`（默认带上人设名）。两条文案都支持 `{command}`、`{prompt}`、`{ref_count}`、`{persona_name}` 占位符；留空恢复默认。
 - 成功后媒体与可选汇报在同一消息里发送：`show_generation_time` 附带生图/视频耗时，`show_request_model` 附带实际成功节点的模型名（默认都关闭）；视频完成时固定带上「🎬 视频生成完成」。
-- 失败时返回可读失败原因；视频先回“已加入队列”，完成后补发媒体。
+- 视频先回“已加入队列”，处理完成后再发媒体；提交或后续处理确定有问题时另发失败说明。
+- 宿主返回 `sent` 才算确认送达；`failed` / `blocked` 是明确失败。宿主返回 `unknown`（或旧宿主没有状态 API）时不会自动重发媒体。图片命令会提示先查看会话；后台视频不会额外发送可能误导的失败通知。
 
 ### 与上游 AstrBot 版的差异
 
@@ -113,7 +132,7 @@ Provider 不同实现可能仅支持其中一部分能力；失败时插件尝�
 
 - `usable_users` 非空时，仅名单和 Mohobot 管理员可用。
 - `blocked_users` 优先拒绝；`allowed_users` 和管理员不受每日上限约束。
-- `daily_limit: 0` 表示不限次数，非零上限按插件进程内计数；重启后清零。此版本不是持久化计费系统。
+- `daily_limit: 0` 表示不限次数，非零上限按插件进程内计数；重启后清零。已接受或提交状态不明的视频任务、投递未确认的媒体均保留本次额度；所有视频节点都明确拒绝提交时退回额度。该计数不是持久化计费系统。
 - 管理命令默认仅允许宿主注入的管理员。
 
 ## 凭据与网络边界
@@ -128,7 +147,7 @@ Provider 不同实现可能仅支持其中一部分能力；失败时插件尝�
 在 Mohobot 主仓库根运行（把本仓库目录代入 `<plugin-dir>`）：
 
 ```bash
-python -m pip install 'aiohttp>=3.9,<4' pytest
+python -m pip install 'aiohttp>=3.9,<4' pytest ruff pyyaml packaging
 PYTHONPATH=<plugin-dir> python -m pytest -q <plugin-dir>/tests
 python -m compileall -q <plugin-dir>
 ruff check --select E9,F63,F7 <plugin-dir>

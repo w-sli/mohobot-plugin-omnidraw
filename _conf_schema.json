@@ -2,7 +2,7 @@
   "nodes": {
     "type": "list",
     "default": [],
-    "description": "Provider 节点 JSON 字符串列表；每项至少包含 name（或 id）、kind、url、key、model。结果图/视频域名与节点主机不同时，在节点内配置 result_hosts（精确主机名列表）。"
+    "description": "Provider 节点 JSON 字符串列表；填写 name（或 id）、url、model，按服务需要填写 kind、api_key、enabled、timeout_seconds。跨主机结果需设置 result_hosts（精确主机名列表）。视频节点可设置 video_protocol（默认 json，旧协议 multipart）和同源 poll_url（须含 {id}）；轮询间隔在插件全局配置中设置。"
   },
   "chain_text2img": {
     "type": "string",
@@ -27,7 +27,7 @@
   "chain_optimizer": {
     "type": "string",
     "default": "",
-    "description": "提示词优化节点 ID；留空关闭。"
+    "description": "提示词优化链路，逗号分隔节点 ID，按顺序尝试；同时需开启 optimizer_enabled。"
   },
   "personas": {
     "type": "list",
@@ -112,7 +112,7 @@
   "daily_limit": {
     "type": "int",
     "default": 0,
-    "description": "每用户每日图片请求上限；0 表示不限制。"
+    "description": "每用户每日生成请求上限；0 表示不限制。"
   },
   "cache_max_mb": {
     "type": "int",
@@ -132,16 +132,16 @@
   "poll_interval": {
     "type": "float",
     "default": 0.0,
-    "description": "视频任务轮询间隔秒数；0 表示禁用轮询。"
+    "description": "视频任务轮询间隔秒数；0 表示禁用视频请求，必须设置为大于 0 的值才会提交任务。"
   },
   "polling_timeout_seconds": {
     "type": "int",
     "default": 180,
-    "description": "视频任务最大轮询等待秒数。"
+    "description": "视频任务最大轮询等待秒数；实际值还受节点 timeout_seconds 与代码上限约束。"
   },
   "polling_max_attempts": {
     "type": "int",
     "default": 90,
-    "description": "视频任务最多轮询次数。"
+    "description": "视频任务最多轮询次数；连续三次轮询请求失败后放弃，瞬时单次失败会继续等待。"
   }
 }

@@ -422,7 +422,8 @@ def test_video_json_submission_includes_reference_mode_images_and_options():
     asyncio.run(run())
 
 
-def test_video_explicit_multipart_compatibility_and_nested_task_aliases():
+@pytest.mark.parametrize("references", [[], [_png()]], ids=["text", "reference"])
+def test_video_explicit_multipart_compatibility_and_nested_task_aliases(references):
     async def run():
         session = FakeSession([
             FakeResponse(_json({"data": {"task_id": "job1", "status": "SUBMITTED"}})),
@@ -437,11 +438,27 @@ def test_video_explicit_multipart_compatibility_and_nested_task_aliases():
             "video_protocol": "multipart",
             "poll_interval": 0.05,
         })
-        media = await providers.generate(session, node, "video", "animate", [], {"seconds": 5})
+        media = await providers.generate(session, node, "video", "animate", references, {"seconds": 5})
         assert media.kind == "video"
         request = session.calls[0][2]
         assert "json" not in request
-        assert isinstance(request["data"], aiohttp.FormData)
+        form = request["data"]
+        assert form.headers["Content-Type"].startswith("multipart/form-data; boundary=")
+
+        class Buffer:
+            data = bytearray()
+
+            async def write(self, data):
+                self.data.extend(data)
+
+        buffer = Buffer()
+        await form.write(buffer)
+        assert b'name="model"\r\n\r\nvideo-model\r\n' in buffer.data
+        assert b'name="prompt"\r\n\r\nanimate\r\n' in buffer.data
+        assert b'name="seconds"\r\n\r\n5\r\n' in buffer.data
+        assert (b'name="input_reference"' in buffer.data) == bool(references)
+        if references:
+            assert references[0] in buffer.data
         assert node.video_protocol == "multipart"
         assert session.calls[1][1] == "https://video.example/v1/videos/job1"
         assert session.calls[2][1] == "https://video.example/out.mp4"
@@ -503,8 +520,75 @@ def test_video_poll_tolerates_transient_failures_but_gives_up_after_three():
             FakeResponse(b"{}", status=500),
             FakeResponse(b"{}", status=500),
         ])
-        with pytest.raises(ProviderError, match="failed"):
+        with pytest.raises(providers.VideoSubmissionError, match="follow-up failed") as failed:
             await providers.generate(broken, node, "video", "go", [], {})
+        assert failed.value.accepted is True
+        assert failed.value.task_id == "job1"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status, uncertain", [(400, False), (401, False), (408, True), (409, True), (503, True)])
+@pytest.mark.parametrize("protocol", ["json", "multipart"])
+def test_video_post_failure_classifies_rejection_vs_uncertainty(status, uncertain, protocol):
+    async def run():
+        session = FakeSession([FakeResponse(b"{}", status=status)])
+        node = Node(kind="video", url="https://video.example/v1/videos")
+        node.video_protocol = protocol
+        with pytest.raises(ProviderError) as failure:
+            await providers.generate(session, node, "video", "animate", [], {})
+        assert isinstance(failure.value, providers.VideoSubmissionError) is uncertain
+        if uncertain:
+            assert failure.value.accepted is False
+        assert [call[0] for call in session.calls] == ["POST"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ratio, expected", [("inf:inf", ""), ("nan:1", ""), ("1e308:1e308", "1024x1024"), ("1e308:1e-308", "1024x16")])
+def test_image_aspect_ratio_handles_nonfinite_and_extreme_inputs(ratio, expected):
+    assert providers._aspect_ratio_to_size(ratio) == expected
+
+
+def test_video_accepted_task_poll_failure_stops_before_any_fallback_submission():
+    async def run():
+        primary = FakeSession([
+            FakeResponse(_json({"id": "paid-primary", "status": "queued"})),
+            FakeResponse(b"{}", status=500),
+            FakeResponse(b"{}", status=500),
+            FakeResponse(b"{}", status=500),
+        ])
+        node = Node(kind="video", url="https://primary.example/v1/videos", poll_interval=0.05)
+        with pytest.raises(providers.VideoSubmissionError) as captured:
+            await providers.generate(primary, node, "video", "animate", [], {})
+        assert captured.value.accepted is True
+        assert captured.value.task_id == "paid-primary"
+        assert [call[0] for call in primary.calls].count("POST") == 1
+        assert [call[0] for call in primary.calls].count("GET") == 3
+
+        # The adapter treats VideoSubmissionError as terminal instead of trying
+        # the next node; direct provider test proves the original POST remains unique.
+        assert "fallback was stopped" in str(captured.value)
+
+    asyncio.run(run())
+
+
+def test_video_deadline_expiry_does_not_issue_an_extra_poll_request(monkeypatch):
+    clock = {"now": 0.0}
+
+    async def fake_sleep(delay):
+        clock["now"] += delay
+
+    monkeypatch.setattr(providers.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(providers.asyncio, "sleep", fake_sleep)
+
+    async def run():
+        session = FakeSession([FakeResponse(_json({"id": "job1", "status": "queued"}))])
+        node = Node(kind="video", url="https://video.example/v1/videos", poll_interval=2.0)
+        node.poll_timeout = 1.0
+        with pytest.raises(providers.VideoSubmissionError, match="polling timed out"):
+            await providers.generate(session, node, "video", "animate", [], {})
+        assert [call[0] for call in session.calls] == ["POST"]
 
     asyncio.run(run())
 
@@ -516,13 +600,17 @@ def test_video_rejects_cross_host_content_and_invalid_poll_template():
             FakeResponse(_json({"id": "job1", "status": "completed", "content_url": "https://evil.example/video"})),
         ])
         node = Node(kind="video", url="https://video.example/v1/videos", poll_interval=0.05)
-        with pytest.raises(ProviderError, match="disallowed"):
+        with pytest.raises(providers.VideoSubmissionError) as captured:
             await providers.generate(session, node, "video", "animate", [], {})
+        assert captured.value.accepted is True
+        assert captured.value.task_id == "job1"
 
-        bad = Node(kind="video", url="https://video.example/v1/videos", poll_url="https://evil.example/status/{id}")
-        bad_session = FakeSession([FakeResponse(_json({"id": "job", "status": "queued"}))])
-        with pytest.raises(ProviderError, match="poll"):
-            await providers.generate(bad_session, bad, "video", "animate", [], {})
+        for poll_url in ("https://evil.example/status/{id}", "https://video.example/status"):
+            bad = Node(kind="video", url=node.url, poll_url=poll_url)
+            bad_session = FakeSession([])
+            with pytest.raises(ProviderError, match="poll"):
+                await providers.generate(bad_session, bad, "video", "animate", [], {})
+            assert not bad_session.calls
 
     asyncio.run(run())
 

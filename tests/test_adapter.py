@@ -130,6 +130,10 @@ class FakeEvent:
         self.message = message if message is not None else []
 
 
+class _Sent:
+    status = "sent"
+
+
 class FakeWS:
     def __init__(self) -> None:
         self.calls: list[tuple] = []
@@ -140,6 +144,10 @@ class FakeWS:
     async def send_private_msg(self, bot, chat, message, source="") -> None:
         self.calls.append(("private", bot, chat, message, source))
 
+    async def send_message_with_status(self, bot, kind, chat, message, *, source=""):
+        self.calls.append((kind, bot, chat, message, source))
+        return _Sent()
+
 
 class FailingWS:
     async def send_group_msg(self, *args, **kwargs) -> None:
@@ -147,6 +155,20 @@ class FailingWS:
 
     async def send_private_msg(self, *args, **kwargs) -> None:
         raise RuntimeError("transport down")
+
+
+class StatusWS:
+    class Result:
+        def __init__(self, status):
+            self.status = status
+
+    def __init__(self, status):
+        self.status = status
+        self.calls = []
+
+    async def send_message_with_status(self, bot, kind, chat, message, *, source):
+        self.calls.append((bot, kind, chat, message, source))
+        return self.Result(self.status)
 
 
 def _plugin(config=None):
@@ -205,18 +227,30 @@ def test_send_routes_group_and_private_messages():
     plugin = _plugin()
     ws = FakeWS()
     plugin._ws = ws
-    assert asyncio.run(plugin._send(("bot", "group", "123"), "hello"))
-    assert asyncio.run(plugin._send(("bot", "private", "456"), "hi"))
+    assert asyncio.run(plugin._send(("bot", "group", "123"), "hello")) == "sent"
+    assert asyncio.run(plugin._send(("bot", "private", "456"), "hi")) == "sent"
+    ws.send_message_with_status = None
+    assert asyncio.run(plugin._send(("bot", "private", "legacy"), "old")) == "unknown"
     assert ws.calls == [
         ("group", "bot", "123", "hello", "plugin:omnidraw"),
         ("private", "bot", "456", "hi", "plugin:omnidraw"),
+        ("private", "bot", "legacy", "old", "plugin:omnidraw"),
     ]
+
+
+def test_send_status_distinguishes_blocked_failed_and_unknown():
+    plugin = _plugin()
+    for status in ("blocked", "failed", "unknown"):
+        ws = StatusWS(status)
+        plugin._ws = ws
+        assert asyncio.run(plugin._send(("bot", "group", "1"), "x")) == status
+        assert len(ws.calls) == 1
 
 
 def test_send_reports_transport_failure():
     plugin = _plugin()
     plugin._ws = FailingWS()
-    assert asyncio.run(plugin._send(("bot", "group", "1"), "x")) is False
+    assert asyncio.run(plugin._send(("bot", "group", "1"), "x")) == "failed"
     assert any("send failed" in record for record in _LOGGER.records)
 
 
@@ -241,6 +275,80 @@ def test_on_message_routes_draw_without_network():
     handled, reply = asyncio.run(plugin.on_message("bot", event, {"message": event.message}))
     assert handled is True
     assert "节点链路" in reply
+
+
+def test_video_fallback_and_quota_depend_on_submission_outcome(monkeypatch):
+    async def run(outcome):
+        plugin = _plugin({
+            "poll_interval": 1,
+            "daily_limit": 1,
+            "nodes": [
+                {"name": "primary", "kind": "video", "url": "https://primary.example/v1/videos", "model": "m"},
+                {"name": "backup", "kind": "video", "url": "https://backup.example/v1/videos", "model": "m"},
+            ],
+            "chain_video": "primary,backup",
+        })
+        plugin.session = object()
+        plugin._ws = FakeWS()
+        plugin._supervisor = types.SimpleNamespace(
+            stopping=False, create_task=lambda job, **kw: asyncio.create_task(job, name=kw["name"]),
+        )
+        calls = []
+
+        async def fake_generate(session, node, mode, prompt, refs, options):
+            calls.append(node.name)
+            if outcome == "rejected":
+                raise adapter.ProviderError("rejected")
+            raise adapter.VideoSubmissionError("check task-1", task_id="task-1", accepted=outcome == "accepted")
+
+        monkeypatch.setattr(adapter, "generate", fake_generate)
+        assert "加入队列" in await plugin._draw("100", ("bot", "private", "100"), "video", "animate", ())
+        result = await next(iter(plugin.video_tasks))
+        if outcome == "rejected":
+            assert calls == ["primary", "backup"]
+            assert result == adapter.FAILED
+            assert plugin._reserve("100")[0] is True
+        else:
+            assert calls == ["primary"]
+            assert "task-1" in result
+            assert plugin._reserve("100")[0] is False
+
+    for outcome in ("accepted", "uncertain", "rejected"):
+        asyncio.run(run(outcome))
+
+
+def test_media_delivery_status_does_not_retry_generation(monkeypatch):
+    async def run(status):
+        plugin = _plugin({
+            "daily_limit": 1,
+            "nodes": [
+                {"name": name, "kind": "openai_image", "url": "https://images.example/v1", "model": "m"}
+                for name in ("primary", "backup")
+            ],
+            "chain_text2img": "primary,backup",
+        })
+        plugin.session = object()
+        plugin._ws = StatusWS(status)
+        calls = []
+
+        async def fake_generate(session, node, mode, prompt, refs, options):
+            calls.append(node.name)
+            return types.SimpleNamespace(kind="image", data=_PNG_1X1, extension="png", model="m")
+
+        monkeypatch.setattr(adapter, "generate", fake_generate)
+        result = await plugin._draw("100", ("bot", "private", "100"), "image", "cat", (), announce=False)
+        assert calls == ["primary"]
+        assert len(plugin._ws.calls) == 1
+        if status == "sent":
+            assert result is None
+        elif status == "unknown":
+            assert "未能确认" in result
+        else:
+            assert "发送失败" in result or "拦截" in result
+        assert plugin._reserve("100")[0] is (status in {"failed", "blocked"})
+
+    for status in ("sent", "failed", "blocked", "unknown"):
+        asyncio.run(run(status))
 
 
 def test_video_requires_positive_poll_interval():
@@ -456,6 +564,49 @@ def test_manage_lists_and_switches_personas_by_index_name_and_id():
         assert "缓存未启用" in plugin._manage("/清理缓存", "", "admin")
     finally:
         adapter.Plugin._admins = frozenset()
+
+
+def test_optimizer_chain_switch_changes_actual_optimizer_node():
+    plugin = _plugin({
+        "optimizer_enabled": True,
+        "chain_optimizer": "first",
+        "nodes": [
+            {"name": "first", "kind": "openai_chat", "url": "https://first.example/v1", "model": "m"},
+            {"name": "backup", "kind": "openai_chat", "url": "https://backup.example/v1", "model": "m"},
+        ],
+        "chain_text2img": "first",
+    })
+    plugin.session = object()
+    plugin._ws = FakeWS()
+    adapter.Plugin._admins = frozenset({"admin"})
+    captured = []
+    original_optimize = adapter.optimize
+    original_generate = adapter.generate
+
+    async def fake_optimize(session, node, prompt):
+        captured.append(node.name)
+        if node.name == "backup":
+            raise adapter.ProviderError("test optimizer unavailable")
+        return prompt
+
+    async def fake_generate(session, node, mode, prompt, refs, options):
+        return types.SimpleNamespace(kind="image", data=_PNG_1X1, extension="png", model=node.name)
+
+    adapter.optimize = fake_optimize
+    adapter.generate = fake_generate
+    try:
+        assert "已将 backup" in plugin._manage("/切换链路", "副脑 backup", "admin")
+        result = asyncio.run(plugin._generate(
+            ("bot", "private", "100"), "image", "cat", (), plugin.config,
+            {node.name: node for node in plugin.config.nodes}, plugin.config.nodes, report={},
+        ))
+    finally:
+        adapter.optimize = original_optimize
+        adapter.generate = original_generate
+        adapter.Plugin._admins = frozenset()
+
+    assert result is True
+    assert captured == ["backup", "first"]
 
 
 def test_manage_switches_chain_by_chinese_target_and_model_index():

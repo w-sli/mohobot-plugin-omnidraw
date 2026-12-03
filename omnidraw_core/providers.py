@@ -24,6 +24,7 @@ import base64
 import binascii
 import ipaddress
 import json
+import math
 import re
 import time
 import weakref
@@ -43,6 +44,7 @@ from aiohttp.resolver import ThreadedResolver
 __all__ = [
     "Media",
     "ProviderError",
+    "VideoSubmissionError",
     "fetch_image",
     "generate",
     "new_session",
@@ -88,6 +90,15 @@ class Media:
 
 class ProviderError(RuntimeError):
     """Safe, non-sensitive provider or media validation failure."""
+
+
+class VideoSubmissionError(ProviderError):
+    """An accepted or ambiguous video POST must not trigger automatic fallback."""
+
+    def __init__(self, message: str, task_id: str = "", *, accepted: bool = False) -> None:
+        super().__init__(message)
+        self.task_id = task_id
+        self.accepted = accepted
 
 
 class _PublicResolver(AbstractResolver):
@@ -512,6 +523,7 @@ async def _request(
     data: Any = None,
     max_bytes: int = MAX_JSON_BYTES,
     auth_headers: bool = False,
+    submission_state: dict[str, Any] | None = None,
 ) -> tuple[int, bytes, Mapping[str, Any]]:
     _validate_session(session)
     _, _host = _https_url(url)
@@ -525,8 +537,15 @@ async def _request(
     if data is not None:
         kwargs["data"] = data
     try:
+        if submission_state is not None:
+            submission_state["attempted"] = True
         async with session.request(method, url, **kwargs) as response:
             status = int(response.status)
+            if submission_state is not None:
+                if 200 <= status < 300:
+                    submission_state["accepted"] = True
+                elif 400 <= status < 500 and status not in {408, 409}:
+                    submission_state["rejected"] = True
             response_headers = getattr(response, "headers", {}) or {}
             raw = await _collect(response, max_bytes)
     except ProviderError:
@@ -627,15 +646,15 @@ def _aspect_ratio_to_size(value: Any, *, long_side: int = 1024) -> str:
             width_ratio, height_ratio = float(text), 1.0
         except ValueError:
             return ""
-    if not (width_ratio > 0 and height_ratio > 0):
+    if not all(math.isfinite(side) and side > 0 for side in (width_ratio, height_ratio)):
         return ""
 
     def round16(number: float) -> int:
         return max(16, int(round(number / 16.0)) * 16)
 
     if width_ratio >= height_ratio:
-        return f"{long_side}x{round16(long_side * height_ratio / width_ratio)}"
-    return f"{round16(long_side * width_ratio / height_ratio)}x{long_side}"
+        return f"{long_side}x{round16(long_side * (height_ratio / width_ratio))}"
+    return f"{round16(long_side * (width_ratio / height_ratio))}x{long_side}"
 
 
 def _options_for_images(options: Any) -> dict[str, Any]:
@@ -1100,6 +1119,32 @@ def _video_task_paths(base: str, task_id: str) -> tuple[str, str]:
 async def _video_generate(
     session: Any, node: Any, prompt: str, references: list[tuple[bytes, str, str]], options: Any
 ) -> Media:
+    submission_state: dict[str, Any] = {"attempted": False, "accepted": False, "task_id": ""}
+    try:
+        return await _video_generate_impl(session, node, prompt, references, options, submission_state)
+    except VideoSubmissionError:
+        raise
+    except Exception as exc:
+        if submission_state["attempted"] and not submission_state.get("rejected"):
+            task_id = str(submission_state.get("task_id") or "")
+            accepted = bool(submission_state.get("accepted"))
+            if accepted and task_id:
+                if isinstance(exc, ProviderError) and str(exc) == "Video generation timed out.":
+                    detail = f"Video task polling timed out; automatic fallback was stopped. Task ID: {task_id}."
+                else:
+                    detail = f"Video task was accepted but follow-up failed; automatic fallback was stopped. Task ID: {task_id}."
+            elif accepted:
+                detail = "Video submission was accepted; follow-up failed and no task ID was returned. Check the provider task list before retrying."
+            else:
+                detail = "Video submission outcome is uncertain; automatic fallback was stopped. Check the provider task list before retrying."
+            raise VideoSubmissionError(detail, task_id=task_id, accepted=accepted) from exc
+        raise
+
+
+async def _video_generate_impl(
+    session: Any, node: Any, prompt: str, references: list[tuple[bytes, str, str]], options: Any,
+    submission_state: dict[str, Any],
+) -> Media:
     base, provider_host = _node_url(node)
     model = _model(node)
     headers = _bearer(node)
@@ -1112,16 +1157,27 @@ async def _video_generate(
     if protocol not in {"json", "multipart"}:
         raise ProviderError("Unsupported video protocol.")
 
+    poll_template = None
+    configured_poll = getattr(node, "poll_url", None)
+    if configured_poll:
+        poll_template, poll_host = _https_url(configured_poll)
+        poll_parts = urlsplit(poll_template)
+        if poll_host != provider_host or not any("{id}" in part for part in (poll_parts.path, poll_parts.query)):
+            raise ProviderError("Invalid video poll endpoint.")
+
     if protocol == "multipart":
-        # Explicit legacy compatibility only. Do not retry by switching formats:
-        # providers may create a task before a proxy returns an ambiguous error.
-        form = aiohttp.FormData()
-        form.add_field("model", model)
-        form.add_field("prompt", prompt)
-        for key, value in opts.items():
-            form.add_field(key, str(value))
-        _multipart_refs(form, references, field="input_reference")
-        _, raw, _ = await _request(session, "POST", base, timeout=timeout, headers=headers, data=form)
+        # FormData without a file part defaults to URL encoding on aiohttp 3.9.
+        form = aiohttp.MultipartWriter("form-data")
+        for key, value in {"model": model, "prompt": prompt, **opts}.items():
+            form.append(str(value)).set_content_disposition("form-data", name=key)
+        for index, (ref, ext, mime) in enumerate(references):
+            form.append(ref, {"Content-Type": mime}).set_content_disposition(
+                "form-data", name="input_reference", filename=f"reference-{index}.{ext}",
+            )
+        _, raw, _ = await _request(
+            session, "POST", base, timeout=timeout, headers=headers, data=form,
+            submission_state=submission_state,
+        )
     else:
         body: dict[str, Any] = {
             "model": model,
@@ -1141,9 +1197,19 @@ async def _video_generate(
             timeout=timeout,
             headers={**headers, "Content-Type": "application/json"},
             json_body=body,
+            submission_state=submission_state,
         )
-    task = _decode_json(raw)
+    try:
+        task = _decode_json(raw)
+    except ProviderError as exc:
+        if submission_state.get("accepted"):
+            raise VideoSubmissionError(
+                "Video submission was accepted, but its task response could not be read; check the provider task list before retrying.",
+                accepted=True,
+            ) from exc
+        raise
     task_id = _video_task_id(task)
+    submission_state["task_id"] = task_id or ""
     status = _video_status(task)
     direct_url, direct_content_url = _video_result(task)
     if task_id is None:
@@ -1169,12 +1235,8 @@ async def _video_generate(
             return _media_from_bytes(video, "video", model)
         raise ProviderError("The video provider returned an invalid task.")
 
-    configured_poll = getattr(node, "poll_url", None)
     poll_path, content_path = _video_task_paths(base, task_id)
-    if configured_poll:
-        poll_template, poll_host = _https_url(configured_poll)
-        if poll_host != provider_host or "{id}" not in poll_template:
-            raise ProviderError("Invalid video poll endpoint.")
+    if poll_template is not None:
         poll_url = poll_template.replace("{id}", quote(task_id, safe=""))
     else:
         parts = urlsplit(base)
@@ -1212,8 +1274,11 @@ async def _video_generate(
             interval = 2.0
         interval = max(0.05, min(MAX_POLL_INTERVAL_SECONDS, interval))
         await asyncio.sleep(min(interval, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProviderError("Video generation timed out.")
         try:
-            _, raw, _ = await _request(session, "GET", poll_url, timeout=min(timeout, max(0.1, deadline - time.monotonic())), headers=headers)
+            _, raw, _ = await _request(session, "GET", poll_url, timeout=min(timeout, remaining), headers=headers)
             state_payload = _decode_json(raw)
         except ProviderError:
             # A failed poll does not cancel the remote job; tolerate a few

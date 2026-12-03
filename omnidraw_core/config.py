@@ -388,13 +388,12 @@ class PluginConfig:
         )
         if not cache_directory or cache_directory in {".", ".."} or "/" in cache_directory or "\\\\" in cache_directory:
             cache_directory = "omnidraw_cache"
-        optimizer_node = _text(
-            data.get(
-                "optimizer_node",
-                data.get("chain_optimizer", optimizer.get("node", optimizer.get("node_id", ""))),
-            ),
-            limit=120,
-        )
+        optimizer_node_value = data.get("optimizer_node", optimizer.get("node", optimizer.get("node_id", "")))
+        optimizer_nodes = _string_list(optimizer_node_value.split(",") if isinstance(optimizer_node_value, str) else optimizer_node_value, max_items=500)
+        configured_chain = chains.get("optimizer", [])
+        if optimizer_nodes and not configured_chain:
+            chains["optimizer"] = optimizer_nodes
+        optimizer_node = optimizer_nodes[0] if len(optimizer_nodes) == 1 else ""
         reference_hosts = tuple(_string_list(data.get("reference_hosts", data.get("image_hosts", [])), max_items=100))
         raw_presets = data.get("presets", [])
         presets: dict[str, str] = {}
@@ -444,7 +443,7 @@ class PluginConfig:
             optimizer_enabled=_bool(
                 data.get("optimizer_enabled", optimizer.get("enabled", False)),
                 False,
-            ) and bool(optimizer_node),
+            ) and bool(chains.get("optimizer") or optimizer_node),
             optimizer_node=optimizer_node,
             max_reference_images=_number(data.get("max_reference_images"), 8, minimum=0, maximum=100),
             max_prompt_chars=_number(data.get("max_prompt_chars"), 4000, minimum=1, maximum=1000000),
