@@ -4,15 +4,21 @@
 
 这是为 [Mohobot](https://github.com/CarefreeSongs712/mohobot) 独立实现的生图适配插件，功能设计参考公开可见的 [AstrBot OmniDraw](https://github.com/diaomin66/astrbot_plugin_omnidraw) 使用行为；本仓库不复制其 Python 源码、页面构建产物或图片。上游在检查时没有声明 OmniDraw 本体许可证；本适配代码单独采用 MIT。来源与依赖说明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
-> 当前开发分支（未发布）：对照上游 `828af2b` 修复 GIF 全入口校验、参考图 GIF 路由、Gemini 原生参数/最终图选择、Chat 图片响应、默认参数优先级、预设解析和自拍人设保留；每次仅支持 1 张成品。现有 `custom_endpoint` 协议保持不变。
+> 版本 0.1.4：对照上游 `828af2b` 修复 GIF 全入口校验、参考图 GIF 路由、Gemini 原生参数/最终图选择、Chat 图片响应及候选优先级、默认参数优先级、预设解析和自拍人设保留；每次仅支持 1 张成品。现有 `custom_endpoint` 协议保持不变。
 >
 > 已发布版本 0.1.3：修复视频 JSON 提交、`mode`、轮询路径/瞬时失败重试，并对齐 OpenAI 图片与 Chat 的中转协议；同步完善发布说明。0.1.2 新增与上游一致的文字汇报（等待提示、可选成功耗时/模型）；0.1.1 修复合法 PNG 被误判为 SVG、空 `b64_json` 未回退 `url`、`result_hosts` 扩展白名单。与 AstrBot 版不是配置或 API 兼容包；请在测试实例验证你的 Provider 接口后再用于常驻服务。
+
+## 从 0.1.3 升级
+
+- GIF 全入口共用严格参数校验；不支持的节点会被跳过，请确认 GIF 链路包含服务商已开通能力的 Images 模型或自定义端点。参考图 GIF 始终走 edits multipart。
+- 每次只支持 1 张成品，`n>1` 会明确拒绝；参考图最多 8 张。超长的人设与动作组合会拒绝，不再截断人设。
+- Chat 优先采用明确的图片字段，文字里的图片链接仅作后备，避免把说明中的参考图当成生成结果。
 
 ## 从 0.1.2 升级
 
 - 视频默认改用 JSON。旧服务只接受 multipart 时，在视频节点对象顶层设置 `"video_protocol":"multipart"`。
 - Chat 不再默认发送 `modalities`。需要此字段的节点在对象顶层设置 `"modalities":["image","text"]`。
-- 配置了完整 `/images/generations` URL 的节点，静态改图仍请求这一路径，最多传前 3 张。要保留静态 edits multipart 行为，把 URL 改为版本根（例如 `https://api.example.com/v1`）或显式 `/images/edits` 地址；当前开发分支中的参考图 GIF 始终切到 edits multipart。
+- 配置了完整 `/images/generations` URL 的节点，静态改图仍请求这一路径，最多传前 3 张。要保留静态 edits multipart 行为，把 URL 改为版本根（例如 `https://api.example.com/v1`）或显式 `/images/edits` 地址；0.1.4 起参考图 GIF 始终切到 edits multipart。
 
 ## 能力
 
