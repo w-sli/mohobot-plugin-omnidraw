@@ -800,6 +800,123 @@ def test_parity_chat_accepts_text_and_image_response_shapes(shape):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("text_shape", ["document_url", "reference_url", "markdown", "data_uri", "ordinary_text"])
+@pytest.mark.parametrize("image_shape", ["image_url", "b64_json", "url"])
+def test_chat_structured_image_precedes_text_links(text_shape, image_shape):
+    async def run():
+        generated = _png_with_text_chunk(b"Comment\x00generated-result")
+        source = _png_with_text_chunk(b"Comment\x00original-reference")
+        encoded = base64.b64encode(generated).decode()
+        reference_uri = "data:image/png;base64," + base64.b64encode(source).decode()
+        text = {
+            "document_url": "https://docs.example/help",
+            "reference_url": "Original reference: https://provider.example/source.png",
+            "markdown": "Reference: ![source](https://provider.example/source.png)",
+            "data_uri": reference_uri,
+            "ordinary_text": "Here is the generated image.",
+        }[text_shape]
+        image = {
+            "image_url": {"type": "image_url", "image_url": {"url": "data:image/png;base64," + encoded}},
+            "b64_json": {"type": "output_image", "b64_json": encoded},
+            "url": {"type": "image", "url": "/generated.png"},
+        }[image_shape]
+        session = _session({"choices": [{"message": {"content": [
+            {"type": "text", "text": text}, image,
+        ]}}]})
+        session.responses.append(FakeResponse(generated if image_shape == "url" else source))
+        media = await providers.generate(session, Node(kind="openai_chat"), "image", "paint", [], {})
+        assert media.data == generated
+        assert [call[0] for call in session.calls] == (["POST", "GET"] if image_shape == "url" else ["POST"])
+        if image_shape == "url":
+            assert session.calls[1][1] == "https://provider.example/generated.png"
+            assert session.calls[1][2]["headers"] == {}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("location", ["message_images", "payload_images", "nested_image", "nested_images"])
+@pytest.mark.parametrize("image_shape", ["object", "string"])
+def test_chat_explicit_image_fields_precede_content_links(location, image_shape):
+    async def run():
+        generated = _png_with_text_chunk(b"Comment\x00generated-result")
+        uri = "data:image/png;base64," + base64.b64encode(generated).decode()
+        image = {"image_url": {"url": uri}} if image_shape == "object" else uri
+        message = {"content": "https://docs.example/help"}
+        payload = {"choices": [{"message": message}]}
+        if location == "message_images":
+            message["images"] = [image]
+        elif location == "payload_images":
+            payload["images"] = [image]
+        elif location == "nested_image":
+            message["content"] = {"text": message["content"], "image": image}
+        else:
+            message["content"] = {"text": message["content"], "images": [image]}
+        session = _session(payload)
+        media = await providers.generate(session, Node(kind="openai_chat"), "image", "paint", [], {})
+        assert media.data == generated
+        assert [call[0] for call in session.calls] == ["POST"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalid_image", [
+    {"type": "image_url", "image_url": {"url": "https://untrusted.example/out.png"}},
+    {"type": "output_image", "b64_json": "not-valid-base64"},
+])
+def test_chat_invalid_structured_image_does_not_fall_back_to_text(invalid_image):
+    async def run():
+        session = _session({"choices": [{"message": {"content": [
+            {"type": "text", "text": "https://provider.example/reference.png"}, invalid_image,
+        ]}}]})
+        session.responses.append(FakeResponse(_png()))
+        with pytest.raises(ProviderError):
+            await providers.generate(session, Node(kind="openai_chat"), "image", "paint", [], {})
+        assert [call[0] for call in session.calls] == ["POST"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("limit", ["array", "depth", "visited"])
+def test_chat_text_fallback_respects_structured_search_limits(limit):
+    async def run():
+        generated = _png_with_text_chunk(b"Comment\x00generated-result")
+        source = _png_with_text_chunk(b"Comment\x00text-fallback")
+        uri = "data:image/png;base64," + base64.b64encode(generated).decode()
+        image = {"type": "image_url", "image_url": {"url": uri}}
+        fallback = {"type": "text", "text": "data:image/png;base64," + base64.b64encode(source).decode()}
+        if limit == "array":
+            content = [fallback, *([None] * 127), image]
+        elif limit == "depth":
+            nested = image
+            for _ in range(9):
+                nested = {"content": nested}
+            content = [fallback, nested]
+        else:
+            content = [fallback, *({"content": [None] * 128} for _ in range(4)), image]
+        session = _session({"choices": [{"message": {"content": content}}]})
+        media = await providers.generate(session, Node(kind="openai_chat"), "image", "paint", [], {})
+        assert media.data == source
+        assert [call[0] for call in session.calls] == ["POST"]
+
+    asyncio.run(run())
+
+
+def test_chat_keeps_first_structured_image_before_later_text_links():
+    async def run():
+        generated = _png_with_text_chunk(b"Comment\x00first-generated-result")
+        uri = "data:image/png;base64," + base64.b64encode(generated).decode()
+        session = _session({"choices": [{"message": {"content": [
+            {"type": "image_url", "image_url": {"url": uri}},
+            {"type": "text", "text": "https://docs.example/help"},
+            {"type": "image", "url": "https://provider.example/second.png"},
+        ]}}]})
+        media = await providers.generate(session, Node(kind="openai_chat"), "image", "paint", [], {})
+        assert media.data == generated
+        assert [call[0] for call in session.calls] == ["POST"]
+
+    asyncio.run(run())
+
+
 def test_parity_chat_reference_order_and_image_options():
     async def run():
         session = _session({"choices": [{"message": {"images": [

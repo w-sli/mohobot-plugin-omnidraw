@@ -854,29 +854,33 @@ def _text_image_value(text: str) -> tuple[str | None, str | None]:
 
 
 def _chat_image_candidates(payload: dict[str, Any]) -> Iterable[tuple[str | None, str | None]]:
-    """Read only known image/content fields, with bounded traversal."""
-    roots: list[Any] = []
+    """Read explicit image fields before text fallbacks, with bounded traversal."""
+    roots: list[tuple[Any, bool]] = []
     choices = payload.get("choices")
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
         message = choices[0].get("message")
         if isinstance(message, dict):
-            roots.extend([message.get("images"), message.get("content")])
-    roots.append(payload.get("images"))
-    pending = [(root, 0, True) for root in reversed(roots)]
+            roots.extend([(message.get("images"), True), (message.get("content"), False)])
+    roots.append((payload.get("images"), True))
+    pending = [(root, 0, image_field) for root, image_field in reversed(roots)]
+    text_fallbacks: list[str] = []
     visited = 0
     while pending and visited < 512:
-        value, depth, allow_text = pending.pop()
+        value, depth, image_field = pending.pop()
         visited += 1
         if depth > 8:
             continue
         if isinstance(value, str):
-            if allow_text:
+            if image_field:
                 encoded, url = _text_image_value(value)
                 if encoded is not None or url is not None:
                     yield encoded, url
+            else:
+                # Explanatory links must not hide a later structured image.
+                text_fallbacks.append(value)
             continue
         if isinstance(value, list):
-            pending.extend((part, depth + 1, allow_text) for part in reversed(value[:128]))
+            pending.extend((part, depth + 1, image_field) for part in reversed(value[:128]))
             continue
         if not isinstance(value, dict):
             continue
@@ -895,7 +899,11 @@ def _chat_image_candidates(payload: dict[str, Any]) -> Iterable[tuple[str | None
                     break
         for key in ("image", "images", "content", "text"):
             if key in value:
-                pending.append((value[key], depth + 1, True))
+                pending.append((value[key], depth + 1, key in {"image", "images"}))
+    for text in text_fallbacks:
+        encoded, url = _text_image_value(text)
+        if encoded is not None or url is not None:
+            yield encoded, url
 
 
 async def _openai_chat(
