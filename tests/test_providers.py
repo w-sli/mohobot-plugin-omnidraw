@@ -159,9 +159,9 @@ def test_invalid_provider_url_is_rejected_before_io(url: str):
 def test_openai_generation_derives_images_path_and_validates_gif():
     async def run():
         session = _session({"data": [{"b64_json": base64.b64encode(_GIF).decode()}]})
-        node = Node(url="https://provider.example/v1/chat/completions")
+        node = Node(url="https://provider.example/v1/chat/completions", model="gpt-image-2.6-flare")
         media = await providers.generate(session, node, "gif", "a pixel", [], {"size": "1024x1024", "ignored": "drop"})
-        assert media == Media("image", _GIF, "gif", "image-model")
+        assert media == Media("image", _GIF, "gif", "gpt-image-2.6-flare")
         method, url, kwargs = session.calls[0]
         assert (method, url) == ("POST", "https://provider.example/v1/images/generations")
         assert kwargs["allow_redirects"] is False
@@ -321,7 +321,7 @@ def test_openai_chat_extracts_base64_image_and_encodes_references():
         media = await providers.generate(session, node, "edit", "modify", [_png()], {})
         assert media.data == _png()
         message = session.calls[0][2]["json"]["messages"][0]["content"]
-        assert message[1]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert message[0]["image_url"]["url"].startswith("data:image/png;base64,")
         assert session.calls[0][1] == "https://provider.example/v1/chat/completions"
 
     asyncio.run(run())
@@ -771,6 +771,361 @@ def test_openai_chat_blank_base64_falls_back_to_url():
         node = Node(kind="openai_chat", result_hosts=frozenset({"cdn.example"}))
         media = await providers.generate(session, node, "image", "a pixel", [], {})
         assert media.data == _png()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("shape", ["url", "markdown", "text_part", "data_uri", "images_url", "images_string"])
+def test_parity_chat_accepts_text_and_image_response_shapes(shape):
+    async def run():
+        url = "https://provider.example/out.png"
+        data_uri = "data:image/png;base64," + base64.b64encode(_png()).decode()
+        message = {
+            "url": {"content": url},
+            "markdown": {"content": f"完成：![result]({url})"},
+            "text_part": {"content": [{"type": "text", "text": f"![result]({url})"}]},
+            "data_uri": {"content": data_uri},
+            "images_url": {"images": [{"url": url}]},
+            "images_string": {"images": [url]},
+        }[shape]
+        session = _session({"choices": [{"message": message}]})
+        if shape != "data_uri":
+            session.responses.append(FakeResponse(_png()))
+        media = await providers.generate(session, Node(kind="openai_chat"), "image", "paint", [], {})
+        assert media.data == _png()
+        assert len(session.calls) == (1 if shape == "data_uri" else 2)
+        if len(session.calls) == 2:
+            assert session.calls[1][2]["headers"] == {}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("text_shape", ["document_url", "reference_url", "markdown", "data_uri", "ordinary_text"])
+@pytest.mark.parametrize("image_shape", ["image_url", "b64_json", "url"])
+def test_chat_structured_image_precedes_text_links(text_shape, image_shape):
+    async def run():
+        generated = _png_with_text_chunk(b"Comment\x00generated-result")
+        source = _png_with_text_chunk(b"Comment\x00original-reference")
+        encoded = base64.b64encode(generated).decode()
+        reference_uri = "data:image/png;base64," + base64.b64encode(source).decode()
+        text = {
+            "document_url": "https://docs.example/help",
+            "reference_url": "Original reference: https://provider.example/source.png",
+            "markdown": "Reference: ![source](https://provider.example/source.png)",
+            "data_uri": reference_uri,
+            "ordinary_text": "Here is the generated image.",
+        }[text_shape]
+        image = {
+            "image_url": {"type": "image_url", "image_url": {"url": "data:image/png;base64," + encoded}},
+            "b64_json": {"type": "output_image", "b64_json": encoded},
+            "url": {"type": "image", "url": "/generated.png"},
+        }[image_shape]
+        session = _session({"choices": [{"message": {"content": [
+            {"type": "text", "text": text}, image,
+        ]}}]})
+        session.responses.append(FakeResponse(generated if image_shape == "url" else source))
+        media = await providers.generate(session, Node(kind="openai_chat"), "image", "paint", [], {})
+        assert media.data == generated
+        assert [call[0] for call in session.calls] == (["POST", "GET"] if image_shape == "url" else ["POST"])
+        if image_shape == "url":
+            assert session.calls[1][1] == "https://provider.example/generated.png"
+            assert session.calls[1][2]["headers"] == {}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("location", ["message_images", "payload_images", "nested_image", "nested_images"])
+@pytest.mark.parametrize("image_shape", ["object", "string"])
+def test_chat_explicit_image_fields_precede_content_links(location, image_shape):
+    async def run():
+        generated = _png_with_text_chunk(b"Comment\x00generated-result")
+        uri = "data:image/png;base64," + base64.b64encode(generated).decode()
+        image = {"image_url": {"url": uri}} if image_shape == "object" else uri
+        message = {"content": "https://docs.example/help"}
+        payload = {"choices": [{"message": message}]}
+        if location == "message_images":
+            message["images"] = [image]
+        elif location == "payload_images":
+            payload["images"] = [image]
+        elif location == "nested_image":
+            message["content"] = {"text": message["content"], "image": image}
+        else:
+            message["content"] = {"text": message["content"], "images": [image]}
+        session = _session(payload)
+        media = await providers.generate(session, Node(kind="openai_chat"), "image", "paint", [], {})
+        assert media.data == generated
+        assert [call[0] for call in session.calls] == ["POST"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalid_image", [
+    {"type": "image_url", "image_url": {"url": "https://untrusted.example/out.png"}},
+    {"type": "output_image", "b64_json": "not-valid-base64"},
+])
+def test_chat_invalid_structured_image_does_not_fall_back_to_text(invalid_image):
+    async def run():
+        session = _session({"choices": [{"message": {"content": [
+            {"type": "text", "text": "https://provider.example/reference.png"}, invalid_image,
+        ]}}]})
+        session.responses.append(FakeResponse(_png()))
+        with pytest.raises(ProviderError):
+            await providers.generate(session, Node(kind="openai_chat"), "image", "paint", [], {})
+        assert [call[0] for call in session.calls] == ["POST"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("limit", ["array", "depth", "visited"])
+def test_chat_text_fallback_respects_structured_search_limits(limit):
+    async def run():
+        generated = _png_with_text_chunk(b"Comment\x00generated-result")
+        source = _png_with_text_chunk(b"Comment\x00text-fallback")
+        uri = "data:image/png;base64," + base64.b64encode(generated).decode()
+        image = {"type": "image_url", "image_url": {"url": uri}}
+        fallback = {"type": "text", "text": "data:image/png;base64," + base64.b64encode(source).decode()}
+        if limit == "array":
+            content = [fallback, *([None] * 127), image]
+        elif limit == "depth":
+            nested = image
+            for _ in range(9):
+                nested = {"content": nested}
+            content = [fallback, nested]
+        else:
+            content = [fallback, *({"content": [None] * 128} for _ in range(4)), image]
+        session = _session({"choices": [{"message": {"content": content}}]})
+        media = await providers.generate(session, Node(kind="openai_chat"), "image", "paint", [], {})
+        assert media.data == source
+        assert [call[0] for call in session.calls] == ["POST"]
+
+    asyncio.run(run())
+
+
+def test_chat_keeps_first_structured_image_before_later_text_links():
+    async def run():
+        generated = _png_with_text_chunk(b"Comment\x00first-generated-result")
+        uri = "data:image/png;base64," + base64.b64encode(generated).decode()
+        session = _session({"choices": [{"message": {"content": [
+            {"type": "image_url", "image_url": {"url": uri}},
+            {"type": "text", "text": "https://docs.example/help"},
+            {"type": "image", "url": "https://provider.example/second.png"},
+        ]}}]})
+        media = await providers.generate(session, Node(kind="openai_chat"), "image", "paint", [], {})
+        assert media.data == generated
+        assert [call[0] for call in session.calls] == ["POST"]
+
+    asyncio.run(run())
+
+
+def test_parity_chat_reference_order_and_image_options():
+    async def run():
+        session = _session({"choices": [{"message": {"images": [
+            {"b64_json": base64.b64encode(_png()).decode()},
+        ]}}]})
+        await providers.generate(session, Node(kind="openai_chat"), "edit", "paint", [_png()], {
+            "size": "1024x1536", "aspect_ratio": "2:3", "image_size": "2K", "quality": "high",
+            "max_output_tokens": 100,
+        })
+        body = session.calls[0][2]["json"]
+        content = body["messages"][0]["content"]
+        assert content[0]["type"] == "image_url"
+        assert content[-1] == {"type": "text", "text": "paint"}
+        assert body["size"] == "1024x1536"
+        assert body["aspect_ratio"] == "2:3"
+        assert body["image_size"] == "2K" and body["quality"] == "high"
+        assert body["max_tokens"] == 100
+        assert "max_output_tokens" not in body
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind, payload", [
+    ("openai_image", {"data": [{"url": "/files/out.png"}]}),
+    ("openai_chat", {"choices": [{"message": {"images": [{"url": "/files/out.png"}]}}]}),
+])
+def test_parity_relative_image_results_are_resolved_then_checked(kind, payload):
+    async def run():
+        session = _session(payload)
+        session.responses.append(FakeResponse(_png()))
+        media = await providers.generate(session, Node(kind=kind), "image", "paint", [], {})
+        assert media.data == _png()
+        assert session.calls[1][1] == "https://provider.example/files/out.png"
+        assert session.calls[1][2]["headers"] == {}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("base, expected", [
+    ("https://gemini.example", "https://gemini.example/v1beta/models/image-model:generateContent"),
+    ("https://gemini.example/v1", "https://gemini.example/v1/models/image-model:generateContent"),
+    ("https://gemini.example/proxy/v1beta?region=test", "https://gemini.example/proxy/v1beta/models/image-model:generateContent?region=test"),
+    ("https://gemini.example/proxy/models", "https://gemini.example/proxy/models/image-model:generateContent"),
+    ("https://gemini.example/v1/models/pinned", "https://gemini.example/v1/models/pinned:generateContent"),
+    ("https://gemini.example/v1/models/pinned:generateContent?region=test", "https://gemini.example/v1/models/pinned:generateContent?region=test"),
+])
+def test_parity_gemini_resolves_native_endpoint(base, expected):
+    async def run():
+        session = _session({"candidates": [{"content": {"parts": [
+            {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(_png()).decode()}},
+        ]}}]})
+        media = await providers.generate(session, Node(kind="gemini_official", url=base), "image", "paint", [], {})
+        assert session.calls[0][1] == expected
+        assert media.model == ("pinned" if "/pinned" in expected else "image-model")
+        assert session.calls[0][2]["headers"]["x-goog-api-key"] == "secret-test-key"
+
+    asyncio.run(run())
+
+
+def test_parity_gemini_parameters_and_final_image():
+    async def run():
+        final = _png_with_text_chunk(b"Comment\x00final")
+        session = _session({"candidates": [{"content": {"parts": [
+            {"thought": True, "inlineData": {"mimeType": "image/png", "data": base64.b64encode(_png()).decode()}},
+            {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(final).decode()}},
+        ]}}]})
+        media = await providers.generate(session, Node(kind="gemini_official"), "image", "paint", [], {
+            "top_p": 0.8, "top_k": 20, "max_output_tokens": 100, "seed": 42,
+            "size": "1024x576", "image_size": "2k",
+        })
+        config = session.calls[0][2]["json"]["generationConfig"]
+        assert config["topP"] == 0.8 and config["topK"] == 20
+        assert config["maxOutputTokens"] == 100 and config["seed"] == 42
+        assert "top_p" not in config and "top_k" not in config
+        assert config["imageConfig"] == {"aspectRatio": "16:9", "imageSize": "2K"}
+        assert media.data == final
+
+    asyncio.run(run())
+
+
+def test_parity_gif_defaults_and_reference_edits_endpoint():
+    async def run():
+        for refs in ([], [_png()]):
+            session = _session({"data": [{"b64_json": base64.b64encode(_GIF).decode()}]})
+            node = Node(url="https://provider.example/v1/images/generations?api-version=test", model="gpt-image-2.6-flare")
+            media = await providers.generate(session, node, "gif", "wave", refs, {})
+            assert media.extension == "gif"
+            _, url, kwargs = session.calls[0]
+            if refs:
+                assert url == "https://provider.example/v1/images/edits?api-version=test"
+                fields = {str(item[0]["name"]): item[2] for item in kwargs["data"]._fields}
+                assert fields["output_format"] == "gif"
+                assert fields["size"] == "auto" and fields["frame_count"] == "9"
+                assert fields["frame_duration_ms"] == "200"
+                assert "json" not in kwargs
+            else:
+                assert kwargs["json"]["output_format"] == "gif"
+                assert kwargs["json"]["size"] == "auto"
+                assert kwargs["json"]["frame_count"] == 9
+                assert kwargs["json"]["frame_duration_ms"] == 200
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("options", [
+    {"frame_count": 17}, {"frame_count": "abc"}, {"frame_duration_ms": 19},
+    {"size": "1023x1024"}, {"aspect_ratio": "1:1"}, {"complexity": "ultra"},
+    {"stream": True}, {"partial_images": 1}, {"mask": "x"}, {"output_compression": 90},
+])
+def test_parity_invalid_gif_options_fail_before_io(options):
+    async def run():
+        session = FakeSession([])
+        with pytest.raises(ProviderError, match="GIF"):
+            await providers.generate(session, Node(model="gpt-image-2.6-flare"), "gif", "wave", [], options)
+        assert not session.calls
+
+    asyncio.run(run())
+
+
+def test_parity_output_format_gif_rejects_static_output_for_image_mode():
+    async def run():
+        session = _session({"data": [{"b64_json": base64.b64encode(_png()).decode()}]})
+        with pytest.raises(ProviderError, match="GIF"):
+            await providers.generate(session, Node(model="gpt-image-2.6-flare"), "image", "wave", [], {"output_format": "gif"})
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["openai_image", "openai_chat", "custom_endpoint"])
+def test_parity_multiple_outputs_are_rejected_before_io(kind):
+    async def run():
+        session = FakeSession([])
+        with pytest.raises(ProviderError, match="n"):
+            await providers.generate(session, Node(kind=kind), "image", "paint", [], {"n": 2})
+        assert not session.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("value", [
+    "https://evil.example/out.png", "//evil.example/out.png", "http://provider.example/out.png",
+    "https://user:password@provider.example/out.png", "https://127.0.0.1/out.png", "../x\\evil.png",
+])
+@pytest.mark.parametrize("kind", ["openai_image", "openai_chat"])
+def test_parity_relative_result_support_keeps_url_restrictions(kind, value):
+    async def run():
+        payload = {"data": [{"url": value}]} if kind == "openai_image" else {"choices": [{"message": {"images": [{"url": value}]}}]}
+        session = _session(payload)
+        with pytest.raises(ProviderError):
+            await providers.generate(session, Node(kind=kind), "image", "paint", [], {})
+        assert [call[0] for call in session.calls] == ["POST"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind,model", [("openai_image", "old-image"), ("openai_chat", "gpt-image-2.6-flare"), ("gemini_official", "gemini-image")])
+def test_parity_gif_incapable_nodes_are_rejected_before_io(kind, model):
+    async def run():
+        session = FakeSession([])
+        with pytest.raises(ProviderError, match="GIF"):
+            await providers.generate(session, Node(kind=kind, model=model), "gif", "wave", [], {})
+        assert session.calls == []
+
+    asyncio.run(run())
+
+
+def test_parity_custom_contract_still_accepts_native_gif():
+    async def run():
+        session = _session({"media": {"kind": "image", "data": base64.b64encode(_GIF).decode(), "mime_type": "image/gif"}})
+        node = Node(kind="custom_endpoint", url="https://custom.example/generate")
+        media = await providers.generate(session, node, "gif", "wave", [], {})
+        assert media.extension == "gif" and media.data == _GIF
+        body = session.calls[0][2]["json"]
+        assert body["action"] == "generate" and body["mode"] == "gif"
+        assert body["options"] == {"output_format": "gif", "frame_count": 9, "frame_duration_ms": 200, "size": "auto"}
+        assert session.calls[0][1] == node.url
+
+    asyncio.run(run())
+
+
+def test_parity_gemini_never_returns_thought_only_image():
+    async def run():
+        session = _session({"candidates": [{"content": {"parts": [
+            {"thought": True, "inlineData": {"mimeType": "image/png", "data": base64.b64encode(_png()).decode()}},
+        ]}}]})
+        with pytest.raises(ProviderError, match="no image"):
+            await providers.generate(session, Node(kind="gemini_official"), "image", "paint", [], {})
+
+    asyncio.run(run())
+
+
+def test_parity_gemini_explicit_ratio_has_priority_over_size():
+    async def run():
+        session = _session({"candidates": [{"content": {"parts": [
+            {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(_png()).decode()}},
+        ]}}]})
+        node = Node(kind="gemini_official", url="https://gemini.example/v1beta", model="models/image-model")
+        await providers.generate(session, node, "image", "paint", [], {"size": "1024x576", "aspect_ratio": "9:16"})
+        assert session.calls[0][1] == "https://gemini.example/v1beta/models/image-model:generateContent"
+        assert session.calls[0][2]["json"]["generationConfig"]["imageConfig"] == {"aspectRatio": "9:16"}
+
+    asyncio.run(run())
+
+
+def test_parity_gemini_optimizer_uses_same_native_endpoint():
+    async def run():
+        session = _session({"candidates": [{"content": {"parts": [{"text": "clearer prompt"}]}}]})
+        assert await providers.optimize(session, Node(kind="gemini_official", url="https://gemini.example/proxy/v1"), "paint") == "clearer prompt"
+        assert session.calls[0][1] == "https://gemini.example/proxy/v1/models/image-model:generateContent"
 
     asyncio.run(run())
 

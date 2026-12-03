@@ -445,7 +445,7 @@ class PluginConfig:
                 False,
             ) and bool(chains.get("optimizer") or optimizer_node),
             optimizer_node=optimizer_node,
-            max_reference_images=_number(data.get("max_reference_images"), 8, minimum=0, maximum=100),
+            max_reference_images=_number(data.get("max_reference_images"), 8, minimum=0, maximum=8),
             max_prompt_chars=_number(data.get("max_prompt_chars"), 4000, minimum=1, maximum=1000000),
             draw_pending_message=_text(data.get("draw_pending_message"), DEFAULT_DRAW_PENDING_MESSAGE, limit=500)
             or DEFAULT_DRAW_PENDING_MESSAGE,

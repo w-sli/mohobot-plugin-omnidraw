@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from mohobot.api import LLMTool, extract_image_urls, extract_plain_text, logger,
 from .omnidraw_core.cache import CacheStore
 from .omnidraw_core.config import PluginConfig
 from .omnidraw_core.media import MediaValidationError, parse_data_url
+from .omnidraw_core.options import is_gif_request, merge_node_options, normalize_options, supports_gif
 from .omnidraw_core.providers import (
     MAX_REFERENCE_BYTES,
     MAX_REFERENCE_TOTAL,
@@ -44,7 +46,9 @@ OPTION_TYPES = {
     "output_format": str, "image_size": str, "aspect_ratio": str, "complexity": str,
     "n": int, "seconds": int, "frame_count": int, "frame_duration_ms": int,
     "seed": int, "top_k": int, "max_output_tokens": int,
+    "max_tokens": int, "max_completion_tokens": int,
     "temperature": float, "top_p": float,
+    "stream": bool, "partial_images": int, "mask": str, "output_compression": int,
 }
 OPTION_LIMITS = {
     "n": (1, 10), "seconds": (1, 60), "frame_count": (2, 16),
@@ -344,10 +348,9 @@ class Plugin:
             cfg.chains[chain] = [chosen, *(n for n in cfg.chains.get(chain, ()) if n != chosen)]
             return f"已将 {chosen} 设为 {chain} 首选节点。"
         if command == "/添加预设":
-            if len(parts) == 1 and (":" in arg or "：" in arg):
-                name, _, text = arg.replace("：", ":", 1).partition(":")
-                parts = [name.strip(), text.strip()]
-            if len(parts) != 2 or not parts[0] or len(parts[0]) > 120 or len(parts[1]) > cfg.max_prompt_chars:
+            colon_form = re.fullmatch(r"([^\s:：]+)\s*[:：]\s*(.+)", arg.strip(), re.DOTALL)
+            parts = list(colon_form.groups()) if colon_form else arg.split(maxsplit=1)
+            if len(parts) != 2 or not parts[0] or not parts[1].strip() or len(parts[0]) > 120 or len(parts[1]) > cfg.max_prompt_chars:
                 return "用法：/添加预设 <名称> <提示词>（也支持 名称:提示词）"
             cfg.presets[parts[0]] = parts[1]
             return f"已保存预设：{parts[0]}"
@@ -374,11 +377,16 @@ class Plugin:
     @staticmethod
     def _convert_option(key, value):
         kind = OPTION_TYPES[key]
+        if kind is bool:
+            text = str(value).strip().lower()
+            return {"true": True, "false": False, "1": True, "0": False}.get(text)
         try:
             converted = kind(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         if kind is int:
+            if key in {"frame_count", "frame_duration_ms", "partial_images"}:
+                return converted
             low, high = OPTION_LIMITS.get(key, (1, 1_000_000))
             return max(low, min(high, converted))
         if kind is float:
@@ -413,9 +421,15 @@ class Plugin:
                 if value is None and index + 1 < len(tokens) and not tokens[index + 1].startswith("--"):
                     value = tokens[index + 1]
                     consumed = 2
+                if key == "stream" and value is None:
+                    value = "true"
                 converted = None
                 if key in OPTION_TYPES and value is not None:
                     converted = cls._convert_option(key, value)
+                if key in {"frame_count", "frame_duration_ms"}:
+                    options[key] = converted if converted is not None else (value or "")
+                    index += consumed
+                    continue
                 if converted is not None:
                     options[key] = converted
                     index += consumed
@@ -460,7 +474,9 @@ class Plugin:
                 return "视频任务暂不可用，请稍后重试。"
         if mode == "selfie" and cfg.active_persona not in cfg.personas:
             return "请先选择人设。"
-        preset, _, text = prompt.partition(" ")
+        parts = prompt.split(maxsplit=1)
+        preset = parts[0] if parts else ""
+        text = parts[1] if len(parts) > 1 else ""
         if preset.startswith("@"):
             if preset[1:] not in cfg.presets:
                 return "找不到该预设。"
@@ -468,16 +484,23 @@ class Plugin:
         prompt, inline_options = self._parse_options(prompt)
         options = dict(overrides or {})
         options.update(inline_options)
+        try:
+            options = normalize_options(options, force_gif=mode == "gif")
+        except ValueError as exc:
+            return str(exc)
         if not prompt:
             return "请提供提示词。"
+        if is_gif_request(options):
+            chain = [node for node in chain if supports_gif(node.kind, node.model)]
+            if not chain:
+                return "该链路没有支持原生 GIF 的节点；请配置 gpt-image-2.6-sunburst/flare Images 节点。"
         persona_name = ""
+        report: dict[str, Any] = {}
         if mode == "selfie":
-            persona = cfg.personas[cfg.active_persona]
+            persona = replace(cfg.personas[cfg.active_persona])
+            report["persona"] = persona
             persona_name = persona.name or cfg.active_persona
-            prompt = "\n".join(filter(None, (persona.prompt, prompt)))
-            if persona.negative_prompt:
-                prompt += f"\n避免：{persona.negative_prompt}"
-            urls += persona.references
+            urls = persona.references + tuple(urls)
         allowed, day = self._reserve(user)
         if not allowed:
             return "今日生成次数已用完。"
@@ -496,7 +519,6 @@ class Plugin:
             if pending:
                 await self._send(destination, [{"type": "text", "data": {"text": pending}}])
 
-        report: dict[str, Any] = {}
         started = False
 
         async def run():
@@ -551,6 +573,11 @@ class Plugin:
             return "插件服务尚未就绪。"
         async with self.slots:
             started_at = time.perf_counter()
+            try:
+                requested = normalize_options(overrides or {}, force_gif=mode == "gif")
+            except ValueError as exc:
+                return str(exc)
+            gif_requested = is_gif_request(requested)
             refs: list[bytes] = []
             remaining = MAX_REFERENCE_TOTAL
             for url in tuple(dict.fromkeys(urls))[: cfg.max_reference_images]:
@@ -587,9 +614,9 @@ class Plugin:
                 remaining -= len(data)
             if urls and not refs:
                 return "参考图无法读取：请检查图片格式、来源或 reference_hosts 白名单。"
-            provider_mode = ("edit" if refs else "image") if mode in {"image", "selfie"} else mode
+            provider_mode = "gif" if gif_requested else (("edit" if refs else "image") if mode in {"image", "selfie"} else mode)
             prompt = prompt[: cfg.max_prompt_chars]
-            if cfg.optimizer_enabled:
+            if cfg.optimizer_enabled and not gif_requested:
                 names = cfg.chains.get("optimizer", ())
                 if not names and cfg.optimizer_node:
                     names = [cfg.optimizer_node]
@@ -601,14 +628,23 @@ class Plugin:
                         break
                     except ProviderError as exc:
                         logger.warning("OmniDraw optimizer failed: {}", exc)
+            persona = report.get("persona") if report is not None else None
+            if mode == "selfie" and persona is not None:
+                prompt = "\n".join(filter(None, (persona.prompt, prompt)))
+                if persona.negative_prompt:
+                    prompt += f"\n避免：{persona.negative_prompt}"
+                if len(prompt) > cfg.max_prompt_chars:
+                    return f"人设与提示词合计最多 {cfg.max_prompt_chars} 字，请缩短人设或本次描述。"
             for node in chain:
                 if (mode == "video") != (node.kind == "video"):
                     continue
-                raw_options = node.extra.get("options")
-                options = dict(raw_options) if isinstance(raw_options, dict) else {}
-                options.update(overrides or {})
-                if mode == "gif":
-                    options["output_format"] = "gif"
+                if gif_requested and not supports_gif(node.kind, node.model):
+                    continue
+                try:
+                    options = merge_node_options(node.extra.get("options"), requested)
+                except ValueError:
+                    logger.warning("OmniDraw node {} has invalid default options", node.name)
+                    continue
                 if mode == "video":
                     node = replace(node, extra={**node.extra, "poll_interval": cfg.polling_interval_seconds,
                                                 "poll_timeout": cfg.polling_timeout_seconds,
@@ -617,7 +653,7 @@ class Plugin:
                     media = await generate(session, node, provider_mode, prompt, refs, options)
                     if mode == "video" and report is not None:
                         report["video_submitted"] = True
-                    if mode == "gif" and media.extension != "gif":
+                    if is_gif_request(options) and media.extension != "gif":
                         raise ProviderError("Provider did not return a GIF")
                 except VideoSubmissionError as exc:
                     logger.warning("OmniDraw video task on {} needs recovery: {}", node.name, exc)

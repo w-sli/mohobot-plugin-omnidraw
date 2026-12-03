@@ -31,7 +31,9 @@ import weakref
 import zlib
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
+
+from .options import is_gif_request, normalize_options, supports_gif
 
 import aiohttp
 # ResolveResult only exists on newer aiohttp; the host minimum is 3.9, whose
@@ -679,7 +681,7 @@ def _options_for_video(options: Any) -> dict[str, Any]:
 
 
 def _options_for_gemini(options: Any) -> dict[str, Any]:
-    allowed = {"aspect_ratio", "image_size", "temperature", "top_p", "top_k", "max_output_tokens"}
+    allowed = {"aspect_ratio", "image_size", "size", "seed", "temperature", "top_p", "top_k", "max_output_tokens"}
     return _safe_options(options, allowed)
 
 
@@ -691,6 +693,21 @@ def _media_from_bytes(data: bytes, expected_kind: str, model: str = "") -> Media
 def _multipart_refs(form: aiohttp.FormData, references: list[tuple[bytes, str, str]], *, field: str) -> None:
     for index, (raw, ext, mime) in enumerate(references):
         form.add_field(field, raw, filename=f"reference-{index}.{ext}", content_type=mime)
+
+
+def _image_result_url(value: str, base: str) -> str:
+    """Resolve relative image paths before the normal HTTPS/host checks."""
+    if not isinstance(value, str) or not value or len(value) > 4096 or "\\" in value or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in value):
+        raise ProviderError("Invalid HTTPS URL.")
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        raise ProviderError("Invalid HTTPS URL.") from None
+    if not parts.scheme and not parts.netloc:
+        # A relative reference belongs to the configured provider; it never
+        # authorizes a different host or carries provider credentials.
+        value = urljoin(base, value)
+    return _https_url(value)[0]
 
 
 async def _download_result(
@@ -763,7 +780,7 @@ async def _openai_image(
     opts = _options_for_images(options)
     body: dict[str, Any] = {"model": model, "prompt": prompt, "n": 1, **opts}
     explicit_generations = urlsplit(base).path.rstrip("/").lower().endswith("/images/generations")
-    if references and explicit_generations:
+    if references and explicit_generations and not is_gif_request(opts):
         # Parity with the upstream adapter: an explicitly configured
         # generations endpoint keeps its URL and receives JSON with
         # `image`/`image2` data URIs. Only a bare base URL is rewritten to the
@@ -810,63 +827,83 @@ async def _openai_image(
     url = item.get("url")
     if isinstance(url, str):
         return await _download_result(
-            session, url, allowed_hosts=_node_hosts(node, provider_host), expected_kind="image", timeout=timeout, model=model
+            session, _image_result_url(url, base), allowed_hosts=_node_hosts(node, provider_host), expected_kind="image", timeout=timeout, model=model
         )
     raise ProviderError("The provider returned no image.")
 
 
-def _chat_image_candidate(payload: dict[str, Any]) -> Any:
+def _text_image_value(text: str) -> tuple[str | None, str | None]:
+    text = text.strip()
+    if text.startswith("data:image/"):
+        return text, None
+    if text.startswith("https://") and not any(char.isspace() for char in text):
+        return None, text
+    markdown = re.search(r"!\[[^\]]*\]\(([^\s)]+)\)", text)
+    if markdown:
+        value = markdown.group(1)
+        return (value, None) if value.startswith("data:") else (None, value)
+    for match in re.finditer(r"https://[^\s<>\"'\]\)]+", text):
+        value = match.group(0).rstrip(".,;:!?，。；：！？")
+        try:
+            path = urlsplit(value).path.lower()
+        except ValueError:
+            continue
+        if path.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif")):
+            return None, value
+    return None, None
+
+
+def _chat_image_candidates(payload: dict[str, Any]) -> Iterable[tuple[str | None, str | None]]:
+    """Read explicit image fields before text fallbacks, with bounded traversal."""
+    roots: list[tuple[Any, bool]] = []
     choices = payload.get("choices")
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
         message = choices[0].get("message")
         if isinstance(message, dict):
-            for key in ("images", "content"):
-                content = message.get(key)
-                if isinstance(content, list):
-                    for part in content:
-                        if isinstance(part, dict) and (
-                            part.get("type") in {"image_url", "image", "output_image"}
-                            or any(key in part for key in ("image_url", "b64_json", "image_base64"))
-                        ):
-                            return part
-                elif isinstance(content, dict) and (
-                    content.get("type") in {"image_url", "image", "output_image"}
-                    or any(key in content for key in ("image_url", "b64_json", "image_base64"))
-                ):
-                    return content
-    images = payload.get("images")
-    if isinstance(images, list) and images:
-        return images[0]
-    return None
-
-
-def _extract_image_value(candidate: Any) -> tuple[str | None, str | None]:
-    if not isinstance(candidate, dict):
-        return None, None
-    nested = candidate.get("image")
-    if isinstance(nested, dict):
-        encoded, url = _extract_image_value(nested)
+            roots.extend([(message.get("images"), True), (message.get("content"), False)])
+    roots.append((payload.get("images"), True))
+    pending = [(root, 0, image_field) for root, image_field in reversed(roots)]
+    text_fallbacks: list[str] = []
+    visited = 0
+    while pending and visited < 512:
+        value, depth, image_field = pending.pop()
+        visited += 1
+        if depth > 8:
+            continue
+        if isinstance(value, str):
+            if image_field:
+                encoded, url = _text_image_value(value)
+                if encoded is not None or url is not None:
+                    yield encoded, url
+            else:
+                # Explanatory links must not hide a later structured image.
+                text_fallbacks.append(value)
+            continue
+        if isinstance(value, list):
+            pending.extend((part, depth + 1, image_field) for part in reversed(value[:128]))
+            continue
+        if not isinstance(value, dict):
+            continue
+        for key in ("b64_json", "data", "image_base64"):
+            encoded = value.get(key)
+            if isinstance(encoded, str) and encoded.strip():
+                yield encoded, None
+                break
+        else:
+            for key in ("image_url", "url"):
+                target = value.get(key)
+                if isinstance(target, dict):
+                    target = target.get("url")
+                if isinstance(target, str) and target.strip():
+                    yield (target, None) if target.startswith("data:") else (None, target)
+                    break
+        for key in ("image", "images", "content", "text"):
+            if key in value:
+                pending.append((value[key], depth + 1, key in {"image", "images"}))
+    for text in text_fallbacks:
+        encoded, url = _text_image_value(text)
         if encoded is not None or url is not None:
-            return encoded, url
-    for key in ("b64_json", "data", "image_base64"):
-        value = candidate.get(key)
-        # Empty placeholders (`""`) are common alongside a usable URL; skip them
-        # so the image_url/url fallback below still runs.
-        if isinstance(value, str) and value.strip():
-            return value, None
-    image_url = candidate.get("image_url")
-    if isinstance(image_url, dict):
-        image_url = image_url.get("url")
-    if isinstance(image_url, str):
-        if image_url.startswith("data:"):
-            return image_url, None
-        return None, image_url
-    if isinstance(candidate.get("url"), str):
-        value = candidate["url"]
-        if value.startswith("data:"):
-            return value, None
-        return None, value
-    return None, None
+            yield encoded, url
 
 
 async def _openai_chat(
@@ -876,10 +913,11 @@ async def _openai_chat(
     model = _model(node)
     content: Any = prompt
     if references:
-        content = [{"type": "text", "text": prompt}]
+        content = []
         for raw, _ext, mime in references:
             encoded = base64.b64encode(raw).decode("ascii")
             content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+        content.append({"type": "text", "text": prompt})
     body: dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": content}]}
     # `modalities` is an extension used by image-capable chat models; strict
     # OpenAI-compatible relays reject unknown fields, so it is opt-in per node.
@@ -891,7 +929,14 @@ async def _openai_chat(
         and all(isinstance(item, str) and item.strip() for item in modalities)
     ):
         body["modalities"] = [item.strip() for item in modalities]
-    body.update(_safe_options(options, {"temperature", "top_p", "max_tokens", "max_completion_tokens", "seed"}))
+    opts = _safe_options(options, {
+        "temperature", "top_p", "top_k", "max_tokens", "max_completion_tokens", "max_output_tokens", "seed",
+        "size", "aspect_ratio", "image_size", "quality", "style", "background", "output_format",
+    })
+    token_limit = opts.pop("max_output_tokens", None)
+    if token_limit is not None and "max_tokens" not in opts and "max_completion_tokens" not in opts:
+        opts["max_tokens"] = token_limit
+    body.update(opts)
     _, raw, _ = await _request(
         session,
         "POST",
@@ -902,38 +947,70 @@ async def _openai_chat(
         max_bytes=MAX_EMBEDDED_RESPONSE_BYTES,
     )
     payload = _decode_json(raw, MAX_EMBEDDED_RESPONSE_BYTES)
-    candidate = _chat_image_candidate(payload)
-    data, url = _extract_image_value(candidate)
+    data, url = next(iter(_chat_image_candidates(payload)), (None, None))
     if data is not None:
         if data.startswith("data:"):
             return _media_from_bytes(_data_uri(data, "image"), "image", model)
         return _media_from_bytes(_data_field(data, "image"), "image", model)
     if url is not None:
         return await _download_result(
-            session, url, allowed_hosts=_node_hosts(node, provider_host), expected_kind="image", timeout=_node_timeout(node), model=model
+            session, _image_result_url(url, base), allowed_hosts=_node_hosts(node, provider_host), expected_kind="image", timeout=_node_timeout(node), model=model
         )
     raise ProviderError("The provider returned no image.")
 
 
 def _gemini_endpoint(node: Any) -> tuple[str, str]:
     url, host = _node_url(node)
-    return url, host
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/")
+    if path.lower().endswith(":generatecontent"):
+        return url, host
+    model = _model(node).removeprefix("models/")
+    if not model:
+        raise ProviderError("Invalid provider configuration.")
+    if re.search(r"/models/[^/]+$", path, re.IGNORECASE):
+        path += ":generateContent"
+    else:
+        prefix = path or "/v1beta"
+        if not prefix.lower().endswith("/models"):
+            prefix += "/models"
+        path = f"{prefix}/{quote(model, safe='-._~')}:generateContent"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, "")), host
+
+
+_GEMINI_RATIOS = ("1:1", "3:4", "4:3", "9:16", "16:9", "2:3", "3:2", "4:5", "5:4", "21:9", "1:4", "4:1", "1:8", "8:1")
+
+
+def _gemini_ratio(size: Any) -> str:
+    if not isinstance(size, str):
+        return ""
+    match = re.fullmatch(r"\s*([0-9]{1,6})\s*[xX×]\s*([0-9]{1,6})\s*", size)
+    if match is None:
+        return ""
+    width, height = map(int, match.groups())
+    if min(width, height) <= 0:
+        return ""
+    ratio = width / height
+    return min(_GEMINI_RATIOS, key=lambda candidate: abs(math.log(ratio / (int(candidate.split(":")[0]) / int(candidate.split(":")[1])))))
 
 
 def _gemini_generation_config(options: Any, *, image: bool) -> dict[str, Any]:
     opts = _options_for_gemini(options)
     config: dict[str, Any] = {}
-    for key in ("temperature", "top_p", "top_k", "max_output_tokens"):
-        if key in opts:
-            dest = "maxOutputTokens" if key == "max_output_tokens" else key
-            config[dest] = opts[key]
+    names = {"temperature": "temperature", "top_p": "topP", "top_k": "topK", "max_output_tokens": "maxOutputTokens", "seed": "seed"}
+    for source, target in names.items():
+        if source in opts:
+            config[target] = opts[source]
     if image:
         config["responseModalities"] = ["TEXT", "IMAGE"]
-        image_config = {key: opts[key] for key in ("aspect_ratio", "image_size") if key in opts}
+        image_config: dict[str, Any] = {}
+        ratio = opts.get("aspect_ratio") or _gemini_ratio(opts.get("size"))
+        if ratio:
+            image_config["aspectRatio"] = ratio
+        if opts.get("image_size"):
+            image_config["imageSize"] = str(opts["image_size"]).upper()
         if image_config:
-            config["imageConfig"] = {
-                ("aspectRatio" if key == "aspect_ratio" else "imageSize"): value for key, value in image_config.items()
-            }
+            config["imageConfig"] = image_config
     return config
 
 
@@ -941,6 +1018,7 @@ async def _gemini_generate(
     session: Any, node: Any, prompt: str, references: list[tuple[bytes, str, str]], options: Any
 ) -> Media:
     url, _host = _gemini_endpoint(node)
+    request_model = unquote(urlsplit(url).path.rsplit("/", 1)[-1].rsplit(":", 1)[0])
     parts: list[dict[str, Any]] = [{"text": prompt}]
     for raw, _ext, mime in references:
         parts.append({"inlineData": {"mimeType": mime, "data": base64.b64encode(raw).decode("ascii")}})
@@ -962,13 +1040,18 @@ async def _gemini_generate(
             response_parts = content.get("parts") if isinstance(content, dict) else None
             if not isinstance(response_parts, list):
                 continue
-            for part in response_parts:
-                inline = part.get("inlineData", part.get("inline_data")) if isinstance(part, dict) else None
+            for part in reversed(response_parts):
+                if not isinstance(part, dict) or part.get("thought"):
+                    continue
+                inline = part.get("inlineData", part.get("inline_data"))
                 if not isinstance(inline, dict):
                     continue
+                mime = inline.get("mimeType", inline.get("mime_type", ""))
+                if not isinstance(mime, str) or not mime.lower().startswith("image/"):
+                    continue
                 encoded = inline.get("data")
-                if isinstance(encoded, str):
-                    return _media_from_bytes(_data_field(encoded, "image"), "image", getattr(node, "model", ""))
+                if isinstance(encoded, str) and encoded.strip():
+                    return _media_from_bytes(_data_field(encoded, "image"), "image", request_model)
     raise ProviderError("The provider returned no image.")
 
 
@@ -1329,6 +1412,13 @@ async def generate(
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 100_000:
         raise ProviderError("Invalid prompt.")
     provider_kind = _node_kind(node)
+    try:
+        options = normalize_options(options, force_gif=mode == "gif")
+    except ValueError as exc:
+        raise ProviderError(str(exc)) from None
+    gif_requested = is_gif_request(options)
+    if gif_requested and not supports_gif(provider_kind, _model(node)):
+        raise ProviderError("This node does not support native GIF generation.")
     refs = _references(references)
     if provider_kind == "video" or mode == "video":
         if provider_kind != "video":
@@ -1342,7 +1432,7 @@ async def generate(
         result = await _gemini_generate(session, node, prompt, refs, options)
     else:
         result = await _custom_generate(session, node, mode, prompt, refs, options)
-    if mode == "gif" and result.extension != "gif":
+    if gif_requested and result.extension != "gif":
         raise ProviderError("The provider returned non-GIF output for GIF mode.")
     return result
 
