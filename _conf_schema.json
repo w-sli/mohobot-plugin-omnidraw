@@ -2,7 +2,7 @@
   "nodes": {
     "type": "list",
     "default": [],
-    "description": "Provider 节点 JSON 字符串列表；填写 name（或 id）、url、model，按服务需要填写 kind、api_key、enabled、timeout_seconds。跨主机结果需设置 result_hosts（精确主机名列表）。视频节点可设置 video_protocol（默认 json，旧协议 multipart）和同源 poll_url（须含 {id}）；轮询间隔在插件全局配置中设置。"
+    "description": "Provider 节点 JSON 字符串列表；填写 name（或 id）、url、model，按服务需要填写 kind、api_key、enabled、timeout_seconds。Gemini 可填公网 HTTPS 基址或完整 generateContent 地址；跨主机结果需设置 result_hosts。options 为默认参数对象，单次参数优先；显式 GIF 不继承静态默认值。custom_endpoint 保留本插件的 action/media 协议。视频可设置 video_protocol（默认 json，旧协议 multipart）和同源 poll_url（须含 {id}）。"
   },
   "chain_text2img": {
     "type": "string",
@@ -17,7 +17,7 @@
   "chain_gif": {
     "type": "string",
     "default": "image",
-    "description": "GIF 链路，逗号分隔节点 ID。"
+    "description": "GIF 链路，逗号分隔节点 ID；标准 Images 使用支持 GIF 的 gpt-image-2.6-sunburst/flare 模型，跳过不支持节点。"
   },
   "chain_video": {
     "type": "string",
@@ -82,7 +82,7 @@
   "max_reference_images": {
     "type": "int",
     "default": 8,
-    "description": "每次请求最多参考图数量。"
+    "description": "每次请求参考图数量，范围 0–8；自拍先保留人设参考图，再合并当前消息图片。"
   },
   "max_prompt_chars": {
     "type": "int",

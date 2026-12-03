@@ -505,7 +505,7 @@ def test_parse_options_extracts_known_values_and_keeps_unknown_text():
         "赛博朋克猫 --size 1024x1536 --quality=high --frame_count 99 --unknown x"
     )
     assert prompt == "赛博朋克猫 --unknown x"
-    assert options == {"size": "1024x1536", "quality": "high", "frame_count": 16}
+    assert options == {"size": "1024x1536", "quality": "high", "frame_count": 99}
 
 
 def test_parse_options_rejects_invalid_values_and_keeps_them_in_prompt():
@@ -724,6 +724,206 @@ def test_generate_attaches_optional_time_and_model_report():
     assert "生图耗时" in message[0]["data"]["text"]
     assert "image-model" in message[0]["data"]["text"]
     assert message[1]["type"] == "image"
+
+
+def test_parity_preset_colon_syntax_and_multiline_expansion(monkeypatch):
+    plugin = _plugin({**_image_node_config(), "admin_only_management": False})
+    plugin.session = object()
+    plugin._ws = FakeWS()
+    for separator in (":", "："):
+        assert "已保存" in plugin._manage("/添加预设", f"胶片{separator}35mm film portrait --quality high", "100")
+        assert plugin.config.presets == {"胶片": "35mm film portrait --quality high"}
+    captured = {}
+
+    async def fake_generate(destination, mode, prompt, urls, cfg, nodes, chain, overrides, report=None):
+        captured.update(prompt=prompt, options=overrides)
+        return True
+
+    monkeypatch.setattr(plugin, "_generate", fake_generate)
+    assert asyncio.run(plugin._draw("100", ("bot", "private", "100"), "image", "@胶片\n红裙 --quality low", ())) is None
+    assert captured == {"prompt": "35mm film portrait 红裙", "options": {"quality": "low"}}
+
+
+def test_parity_request_ratio_overrides_default_size(monkeypatch):
+    config = _image_node_config()
+    config["nodes"][0]["options"] = {"size": "1536x1024", "quality": "high"}
+    plugin = _plugin(config)
+    plugin.session = object()
+    plugin._ws = FakeWS()
+    captured = []
+
+    async def fake_generate(session, node, mode, prompt, refs, options):
+        captured.append(options)
+        return types.SimpleNamespace(kind="image", data=_PNG_1X1, extension="png", model="m")
+
+    monkeypatch.setattr(adapter, "generate", fake_generate)
+    for suffix in ("", " --size 512x512"):
+        assert asyncio.run(plugin._draw("100", ("bot", "private", "100"), "image", f"cat --aspect_ratio 9:16{suffix}", ())) is None
+    assert captured[0] == {"quality": "high", "aspect_ratio": "9:16"}
+    assert captured[1] == {"quality": "high", "aspect_ratio": "9:16", "size": "512x512"}
+
+
+def test_parity_gif_intent_survives_every_image_entry_and_static_fallback(monkeypatch):
+    gif = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+    for mode in ("gif", "image", "selfie"):
+        plugin = _plugin({
+            "nodes": [{"name": name, "kind": "openai_image", "url": "https://provider.example/v1", "model": "gpt-image-2.6-flare",
+                       "options": {"size": "3840x2160", "quality": "high"}} for name in ("first", "backup")],
+            "chain_text2img": "first,backup", "chain_gif": "first,backup", "chain_selfie": "first,backup",
+            "chain_optimizer": "first", "optimizer_enabled": True,
+            "personas": [{"id": "p", "base_prompt": "固定黑发人设"}], "active_persona": "p",
+        })
+        plugin.session = object()
+        plugin._ws = FakeWS()
+        captured = []
+
+        async def forbidden_optimizer(*args):
+            raise AssertionError("GIF must bypass the static optimizer")
+
+        async def fake_generate(session, node, provider_mode, prompt, refs, options):
+            captured.append((node.name, provider_mode, prompt, options))
+            is_first = node.name == "first"
+            return types.SimpleNamespace(kind="image", data=_PNG_1X1 if is_first else gif,
+                                         extension="png" if is_first else "gif", model=node.model)
+
+        monkeypatch.setattr(adapter, "optimize", forbidden_optimizer)
+        monkeypatch.setattr(adapter, "generate", fake_generate)
+        suffix = "" if mode == "gif" else " --output_format gif"
+        assert asyncio.run(plugin._draw("100", ("bot", "private", "100"), mode, "挥手后回到原姿势" + suffix, (), announce=False)) is None
+        assert [item[0] for item in captured] == ["first", "backup"]
+        assert all(item[1] == "gif" for item in captured)
+        assert all(item[3] == {"output_format": "gif", "size": "auto", "frame_count": 9, "frame_duration_ms": 200} for item in captured)
+        assert "挥手后回到原姿势" in captured[-1][2]
+        if mode == "selfie":
+            assert "固定黑发人设" in captured[-1][2]
+        assert len(plugin._ws.calls) == 1
+        encoded = plugin._ws.calls[0][3][-1]["data"]["file"].removeprefix("base64://")
+        assert base64.b64decode(encoded) == gif
+
+
+def test_parity_invalid_gif_parameters_and_n_fail_before_generation(monkeypatch):
+    plugin = _plugin({**_image_node_config(), "chain_gif": "image", "daily_limit": 1})
+    plugin.config.nodes[0].model = "gpt-image-2.6-flare"
+    plugin.session = object()
+    plugin._ws = FakeWS()
+
+    async def forbidden_generate(*args):
+        raise AssertionError("invalid request reached generation")
+
+    monkeypatch.setattr(plugin, "_generate", forbidden_generate)
+    for text in ("wave --frame_count 17", "wave --frame_count abc", "wave --frame_duration_ms 19", "wave --size 1023x1024", "wave --aspect_ratio 1:1"):
+        result = asyncio.run(plugin._draw("100", ("bot", "private", "100"), "gif", text, ()))
+        assert isinstance(result, str) and "GIF" in result
+    result = asyncio.run(plugin._draw("100", ("bot", "private", "100"), "image", "cat --n 2", ()))
+    assert isinstance(result, str) and "1" in result
+    assert plugin.usage == {} and plugin._ws.calls == []
+
+
+def test_parity_selfie_optimizer_preserves_persona_and_reference_priority(monkeypatch):
+    persona_image = _PNG_1X1 + b"persona"
+    persona_url = "data:image/png;base64," + base64.b64encode(persona_image).decode()
+    plugin = _plugin({
+        **_image_node_config(), "chain_selfie": "image", "optimizer_enabled": True, "chain_optimizer": "image",
+        "personas": [{"id": "p", "base_prompt": "固定黑发", "negative_prompt": "红发", "references": [persona_url]}],
+        "active_persona": "p", "max_reference_images": 8,
+    })
+    plugin.session = object()
+    plugin._ws = FakeWS()
+    optimized = []
+    captured = {}
+
+    async def fake_optimize(session, node, prompt):
+        optimized.append(prompt)
+        return "walking on the beach"
+
+    async def fake_generate(session, node, mode, prompt, refs, options):
+        captured.update(prompt=prompt, refs=refs)
+        return types.SimpleNamespace(kind="image", data=_PNG_1X1, extension="png", model="m")
+
+    monkeypatch.setattr(adapter, "optimize", fake_optimize)
+    monkeypatch.setattr(adapter, "generate", fake_generate)
+    user_refs = tuple("data:image/png;base64," + base64.b64encode(_PNG_1X1 + bytes([i])).decode() for i in range(8))
+    assert asyncio.run(plugin._draw("100", ("bot", "private", "100"), "selfie", "海边散步", user_refs, announce=False)) is None
+    assert optimized == ["海边散步"]
+    assert "固定黑发" in captured["prompt"] and "红发" in captured["prompt"]
+    assert "walking on the beach" in captured["prompt"]
+    assert captured["refs"][0] == persona_image and len(captured["refs"]) == 8
+
+
+def test_parity_reference_limit_matches_transport_hard_limit():
+    assert adapter.PluginConfig.from_dict({"max_reference_images": 100}).max_reference_images == 8
+
+
+def test_parity_tool_uses_gif_validation_without_losing_selfie(monkeypatch):
+    plugin = _plugin({
+        **_image_node_config(), "llm_tool_enabled": True, "chain_selfie": "image",
+        "personas": [{"id": "p", "base_prompt": "fixed identity"}], "active_persona": "p",
+    })
+    plugin.config.nodes[0].model = "gpt-image-2.6-flare"
+    plugin.session = object()
+    plugin._ws = FakeWS()
+    captured = {}
+    gif = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+
+    async def fake_generate(session, node, mode, prompt, refs, options):
+        captured.update(mode=mode, prompt=prompt, refs=refs, options=options)
+        return types.SimpleNamespace(kind="image", data=gif, extension="gif", model=node.model)
+
+    monkeypatch.setattr(adapter, "generate", fake_generate)
+    context = {"bot_id": "bot", "chat_type": "private", "chat_id": "100", "user_id": "100"}
+    result = asyncio.run(plugin._tool("wave --output_format gif", "selfie", context))
+    assert "发送队列" in result
+    assert captured["mode"] == "gif" and "fixed identity" in captured["prompt"]
+    assert captured["options"]["output_format"] == "gif"
+    assert captured["refs"] == [] and len(plugin._ws.calls) == 1
+
+
+def test_parity_gif_skips_incapable_chain_nodes(monkeypatch):
+    config = _image_node_config()
+    config["nodes"].append({"name": "native", "kind": "openai_image", "url": "https://provider.example/v1", "model": "gpt-image-2.6-flare"})
+    config["chain_gif"] = "image,native"
+    plugin = _plugin(config)
+    plugin.session = object()
+    plugin._ws = FakeWS()
+    calls = []
+
+    async def fake_generate(session, node, mode, prompt, refs, options):
+        calls.append(node.name)
+        return types.SimpleNamespace(kind="image", data=b"GIF89a", extension="gif", model=node.model)
+
+    monkeypatch.setattr(adapter, "generate", fake_generate)
+    assert asyncio.run(plugin._draw("100", ("bot", "private", "100"), "gif", "wave", (), announce=False)) is None
+    assert calls == ["native"]
+
+
+def test_parity_overlong_selfie_preserves_identity_by_refusing_generation(monkeypatch):
+    plugin = _plugin({
+        **_image_node_config(), "chain_selfie": "image", "daily_limit": 1, "max_prompt_chars": 10,
+        "personas": [{"id": "p", "base_prompt": "long fixed identity"}], "active_persona": "p",
+    })
+    plugin.session = object()
+    plugin._ws = FakeWS()
+
+    async def forbidden_generate(*args):
+        raise AssertionError("overlong persona reached provider")
+
+    monkeypatch.setattr(adapter, "generate", forbidden_generate)
+    result = asyncio.run(plugin._draw("100", ("bot", "private", "100"), "selfie", "wave", (), announce=False))
+    assert "合计" in result
+    assert plugin.usage == {} and plugin._ws.calls == []
+
+
+def test_parity_invalid_request_never_fetches_references(monkeypatch):
+    plugin = _plugin({**_image_node_config(), "reference_hosts": ["images.example"]})
+    plugin.session = object()
+
+    async def forbidden_fetch(*args, **kwargs):
+        raise AssertionError("invalid request downloaded a reference")
+
+    monkeypatch.setattr(adapter, "fetch_image", forbidden_fetch)
+    result = asyncio.run(plugin._generate(("bot", "private", "100"), "gif", "wave", ("https://images.example/x.png",),
+                                         plugin.config, {}, [], {"frame_count": 17}))
+    assert "GIF" in result
 
 
 def test_result_segments_are_off_by_default_and_video_always_captioned():

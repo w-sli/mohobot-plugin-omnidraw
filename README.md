@@ -4,13 +4,15 @@
 
 这是为 [Mohobot](https://github.com/CarefreeSongs712/mohobot) 独立实现的生图适配插件，功能设计参考公开可见的 [AstrBot OmniDraw](https://github.com/diaomin66/astrbot_plugin_omnidraw) 使用行为；本仓库不复制其 Python 源码、页面构建产物或图片。上游在检查时没有声明 OmniDraw 本体许可证；本适配代码单独采用 MIT。来源与依赖说明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
-> 版本 0.1.3：修复视频 JSON 提交、`mode`、轮询路径/瞬时失败重试，并对齐 OpenAI 图片与 Chat 的中转协议；同步完善发布说明。0.1.2 新增与上游一致的文字汇报（等待提示、可选成功耗时/模型）；0.1.1 修复合法 PNG 被误判为 SVG、空 `b64_json` 未回退 `url`、`result_hosts` 扩展白名单。与 AstrBot 版不是配置或 API 兼容包；请在测试实例验证你的 Provider 接口后再用于常驻服务。
+> 当前开发分支（未发布）：对照上游 `828af2b` 修复 GIF 全入口校验、参考图 GIF 路由、Gemini 原生参数/最终图选择、Chat 图片响应、默认参数优先级、预设解析和自拍人设保留；每次仅支持 1 张成品。现有 `custom_endpoint` 协议保持不变。
+>
+> 已发布版本 0.1.3：修复视频 JSON 提交、`mode`、轮询路径/瞬时失败重试，并对齐 OpenAI 图片与 Chat 的中转协议；同步完善发布说明。0.1.2 新增与上游一致的文字汇报（等待提示、可选成功耗时/模型）；0.1.1 修复合法 PNG 被误判为 SVG、空 `b64_json` 未回退 `url`、`result_hosts` 扩展白名单。与 AstrBot 版不是配置或 API 兼容包；请在测试实例验证你的 Provider 接口后再用于常驻服务。
 
 ## 从 0.1.2 升级
 
 - 视频默认改用 JSON。旧服务只接受 multipart 时，在视频节点对象顶层设置 `"video_protocol":"multipart"`。
 - Chat 不再默认发送 `modalities`。需要此字段的节点在对象顶层设置 `"modalities":["image","text"]`。
-- 配置了完整 `/images/generations` URL 的节点，带参考图时仍请求这一路径，最多传前 3 张。要保留旧的 edits multipart 行为，把 URL 改为版本根（例如 `https://api.example.com/v1`）或显式 `/images/edits` 地址。
+- 配置了完整 `/images/generations` URL 的节点，静态改图仍请求这一路径，最多传前 3 张。要保留静态 edits multipart 行为，把 URL 改为版本根（例如 `https://api.example.com/v1`）或显式 `/images/edits` 地址；当前开发分支中的参考图 GIF 始终切到 edits multipart。
 
 ## 能力
 
@@ -53,7 +55,9 @@
 /视频 森林里跳舞 --seconds 8
 ```
 
-支持 `size`、`quality`、`style`、`background`、`output_format`、`n`、`image_size`、`aspect_ratio`、`complexity`、`frame_count`、`frame_duration_ms`、`seconds`、`seed`、`temperature`、`top_p`、`top_k`、`max_output_tokens`。各 Provider 只转发自己支持的字段；不认识的 `--参数` 会原样留在提示词里。
+支持 `size`、`quality`、`style`、`background`、`output_format`、`image_size`、`aspect_ratio`、`complexity`、`frame_count`、`frame_duration_ms`、`seconds`、`seed`、`temperature`、`top_p`、`top_k`、`max_output_tokens`、`max_tokens`、`max_completion_tokens`。各 Provider 只转发自己支持的字段；不认识的 `--参数` 会原样留在提示词里。每次返回 1 张成品，`--n` 仅接受 `1`；大于 1 时在生成前拒绝，不再向 Provider 请求多张后只交付第一张。
+
+`/gif`、`/画 --output_format gif` 和 `/自拍 --output_format gif` 共用动图规则：默认 9 帧、每帧 200ms、`size:auto`，不继承节点的静态默认参数，也不调用静态提示词优化器。帧数必须为 2–16 的整数，帧间隔必须为 20–2000ms 的整数；`size` 只接受 `auto` 或宽高均为正整数且是 16 倍数的 `宽x高`，`complexity` 只接受 `low`、`medium`、`high`。GIF 不支持 `aspect_ratio`、流式/局部图片、mask 或压缩参数；非法值在生成前明确拒绝，不再静默夹值。标准 Images 节点仅接受已确认支持 GIF 的 `gpt-image-2.6-sunburst` / `gpt-image-2.6-flare`（含日期后缀）模型；Chat、Gemini、旧图片模型会被跳过。服务商仍须开通对应能力。声明式自定义端点可返回原生 GIF，但所有 GIF 请求都会校验真实返回格式；静态图不会作为成功结果发送。
 
 ## 安装
 
@@ -71,7 +75,7 @@
 {"name":"image","kind":"openai_image","url":"https://api.example.com/v1","api_key":"REPLACE_ME","model":"image-model","enabled":true,"timeout_seconds":120,"result_hosts":["cdn.example.com"]}
 ```
 
-节点字段包括 `name`/`id`、`kind`（默认 `openai_image`）、`url`、`key`/`api_key`（服务需要鉴权时填写）、`model`、`enabled`（填写 URL 和模型时默认启用）、`timeout_seconds`（默认 120）、`result_hosts`（默认空列表）。扩展字段直接写在节点对象里，不套 `extra`。`options` 是节点默认参数对象，单次命令参数优先，各协议只使用其支持的字段。
+节点字段包括 `name`/`id`、`kind`（默认 `openai_image`）、`url`、`key`/`api_key`（服务需要鉴权时填写）、`model`、`enabled`（填写 URL 和模型时默认启用）、`timeout_seconds`（默认 120）、`result_hosts`（默认空列表）。扩展字段直接写在节点对象里，不套 `extra`。`options` 是节点默认参数对象，单次命令参数优先，各协议只使用其支持的字段；用户本次只指定 `aspect_ratio` 时会移除节点默认 `size`，本次同时指定非 `auto` 的 `size` 时仍按显式尺寸处理。
 
 视频节点示例（默认 JSON 协议）：
 
@@ -95,7 +99,7 @@ chain_video=video
 chain_optimizer=
 ```
 
-参考图来自消息图片段，自拍还会合并当前人设的 `references`。`data:` URI 直接解码，不经过网络；HTTPS URL 的精确主机名须在 `reference_hosts` 白名单内。插件拒绝 HTTP、IP 字面量、内网解析结果和重定向，不向参考图主机发送 Provider API Key，也不读取本地图片路径。
+参考图来自当前消息的图片段，自拍先放入当前人设的 `references`，再合并消息图片并去重，最多 8 张（可调低）；固定人设和负面描述不交给优化器改写，仅优化本次动作后再拼接。合并人设后超出 `max_prompt_chars` 会明确拒绝，不截断人设或动作。`data:` URI 直接解码，不经过网络；HTTPS URL 的精确主机名须在 `reference_hosts` 白名单内。插件拒绝 HTTP、IP 字面量、内网解析结果和重定向，不向参考图主机发送 Provider API Key，也不读取本地图片路径。
 
 `personas` 同样是 JSON object 字符串列表，例如：
 
@@ -107,11 +111,13 @@ chain_optimizer=
 
 ### Provider 行为
 
-- `openai_image`：标准 Images generations/edits；无参考图时发送 JSON，带参考图时默认使用 edits multipart。若节点 URL 明确以 `/images/generations` 结尾，则保留该端点并用 JSON 的 `image`/`image2` data URI 传图，最多发送 3 张。可用 `size`、`quality`、`background`、`output_format` 等受限参数；`aspect_ratio` 会转换为 OpenAI Images 接受的 `size`，显式的非 `auto` `size` 优先，`size:auto` 会允许比例转换。
-- `openai_chat`：OpenAI-compatible Chat Completions，解析结构化消息里的图片 data URI、Base64 或 HTTPS URL。需要图像输出声明的中转可在节点中设置 `"modalities":["image","text"]`；默认不发送。
-- `gemini_official`：直接请求配置中的完整 `generateContent` HTTPS endpoint，使用 Gemini inlineData 响应。
-- `custom_endpoint`：POST JSON `{action, mode, model, prompt, references, options}`；响应 `media` 对象必须包含 `kind` 和 base64 `data`/`mime_type` 或受限 HTTPS `url`。提示词优化使用 `{action:"optimize", model, prompt}` 并返回 `{prompt}`。
+- `openai_image`：标准 Images generations/edits；无参考图时发送 JSON，带参考图时默认使用 edits multipart。若节点 URL 明确以 `/images/generations` 结尾，静态改图保留该端点并用 JSON 的 `image`/`image2` data URI 传图，最多发送 3 张；参考图 GIF 始终切换到 edits multipart。可用 `size`、`quality`、`background`、`output_format` 等受限参数；`aspect_ratio` 会转换为 OpenAI Images 接受的 `size`，显式的非 `auto` `size` 优先，`size:auto` 会允许比例转换。
+- `openai_chat`：OpenAI-compatible Chat Completions，参考图放在用户文本之前；解析结构化图片、纯图片 URL、Markdown 图片、文本段内图片链接或 data URI。转发受支持的图像中转参数（如 `size`、`aspect_ratio`、`image_size`、`quality`）；`max_output_tokens` 转为 `max_tokens`，显式 `max_tokens` / `max_completion_tokens` 优先。需要图像输出声明的中转可在节点中设置 `"modalities":["image","text"]`；默认不发送。
+- `gemini_official`：使用 Gemini 原生协议；完整 `:generateContent` 地址保持原样，显式版本路径/代理前缀后追加 `/models/{model}:generateContent`，裸 HTTPS 主机后使用 `/v1beta/models/{model}:generateContent`；路径中已固定的模型优先。必须配置明确的公网 HTTPS URL，不自动回退到外部服务。`top_p` / `top_k` 正确映射到 `topP` / `topK`，支持 `seed`、`maxOutputTokens` 和图片比例/尺寸配置；`size` 转为最接近的原生比例，显式 `aspect_ratio` 优先。响应选择首个有效候选中的最后一张非思考图片，不发送思考草图。
+- `custom_endpoint`：保留本插件已发布协议，POST JSON `{action, mode, model, prompt, references, options}`；响应 `media` 对象必须包含 `kind` 和 base64 `data`/`mime_type` 或受限 HTTPS `url`。提示词优化使用 `{action:"optimize", model, prompt}` 并返回 `{prompt}`。这个类型的协议与 AstrBot 版的同名类型不同，不能直接复制其节点配置。
 - `video`：默认提交 JSON `{model,prompt,mode}`；无参考图时 `mode` 为 `text`，有参考图时为 `reference`，并附带 `images` data URI 数组。提交和轮询支持常见的嵌套任务 ID、状态和结果字段。普通媒体 URL 下载不附带 Provider 凭据；带鉴权的 content URL 必须与提交地址同源。
+
+Images / Chat 返回的相对图片路径先解析到配置的 Provider，再执行原有 HTTPS、精确主机白名单和媒体签名校验；不会向结果地址发送 API Key。绝对 URL 仍须符合 `result_hosts` 规则，HTTP、URL 凭据、内网地址及重定向仍被拒绝。
 
 图片协议中 `b64_json` 为空字符串（同时给出 `url`）时按未提供处理，回退到 URL 下载。PNG 元数据/水印里内嵌的 `<svg` 文本不会被误判为 SVG；只有真正以 XML/SVG 文本开头的响应才会被拒绝。
 
@@ -127,6 +133,8 @@ Provider 不同实现可能仅支持其中一部分能力；图片/Chat 请求�
 ### 与上游 AstrBot 版的差异
 
 本适配是独立实现，不包含 AstrBot Pages、人设参考图上传/排序、`/签到` 领额度、错误文案模板自定义和聊天内修改人设。等待文案可通过 `draw_pending_message`/`selfie_pending_message` 配置，成功后可选择显示耗时与模型。人设参考图可以通过 `personas[].references` 配置 HTTPS URL（受 `reference_hosts` 约束）。配额是进程内计数，不是持久化计费系统。
+
+预设使用 `/画 @预设名`，未实现上游的直接 `/预设名` 宏；`/切换模型` 目前选择链路首选节点，不修改同一节点的模型列表。参考图读取当前消息的顶层图片段，不读取引用消息或 @ 用户头像；LLM 工具当前可使用自拍人设图，但宿主没有提供当前消息图片上下文，因此不支持自然语言工具调用时自动拿到本次图片。工具可用 `mode:selfie` 并在 `prompt` 里加 `--output_format gif` 请求动态自拍。这些流程扩展、完整批量生成和上游式自定义端点协议需另行设计。
 
 ## 权限与额度
 
